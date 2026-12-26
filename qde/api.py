@@ -7,6 +7,7 @@ explorer, so they can be chained. Everything else returns a DataFrame or a figur
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +33,9 @@ PLOT        d.plot("close")                     histogram, bar or line, chosen f
             d.plot("date", "close", color="ticker")
             d.charts()                          a suggested set
             d.missing()  d.missing("heatmap")   missingno: matrix, bar, heatmap, dendrogram
-            d.correlation()
+            d.correlation()                     static=True on any chart: matplotlib instead of Plotly
+CHECK       d.leaks("target", time="date")      features to check before modelling
+            d.report()                          one page: what is wrong, changed, open and not checked
 CLEAN       d.safe_steps()   d.clean()          list, then apply, the fixes that need no decision
             d.replace("volume", {-999: None})   None means missing
             d.fill("close", "forward fill", by="ticker", order="date")
@@ -51,13 +54,21 @@ COMBINE     qde.check_merge(a, b, on="ticker")  exact row counts and warnings be
             c = a.merge(b, left_on="ticker", right_on="symbol")
             qde.concat({"a": a, "b": b})   qde.schemas({"a": a, "b": b})   qde.compare(a, b, on="id")
 KEEP        d.df   d.original   d.log   d.undo()   d.reset()
-            d.save("clean.csv")   d.script("steps.py")
+            d.save("clean.csv")   d.script("steps.py", plain=True)
 """
 
 
 def help() -> None:  # noqa: A001 - qde.help() is what people try first
     """Print every command."""
     print(HELP)
+
+
+def _has(library: str) -> bool:
+    """Is an optional library installed? Checked without importing it."""
+    try:
+        return find_spec(library) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _list(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
@@ -91,6 +102,7 @@ def load(path: str | Path, sheet: str | int | None = None, delimiter: str | None
     options = "".join(f", {k}={v!r}" for k, v in (("delimiter", delimiter),) if v is not None)
     if header_row != loading.AUTO:
         options += f", header_row={header_row!r}"
+    out._ds.plain_load, out._path = table.plain, Path(path).as_posix()
     out._load_code = f"df = load_file({Path(path).as_posix()!r}{options})[{position}].df"
     return out
 
@@ -100,7 +112,10 @@ def explore(df: pd.DataFrame, name: str = "data", quiet: bool = False) -> Explor
     if not isinstance(df, pd.DataFrame):
         raise TypeError(f"Expected a DataFrame, got {type(df).__name__}. Use qde.load() for files.")
     notes: list[str] = []
-    return Explorer(loading._tidy(df.copy(), notes), name, notes, quiet)
+    code = ["df = df.copy()  # your DataFrame"]
+    out = Explorer(loading._tidy(df.copy(), notes, code), name, notes, quiet)
+    out._ds.plain_load = "\n".join(code)
+    return out
 
 
 def _frame(data: Explorer | pd.DataFrame) -> pd.DataFrame:
@@ -113,8 +128,10 @@ class Explorer:
     def __init__(self, df: pd.DataFrame, name: str = "data", notes: list[str] | None = None, quiet: bool = False) -> None:
         self._ds = cleaning.Dataset(name, df, notes or [])
         self._load_code = ""
+        self._path = "YOUR_FILE"
         self._cache: dict[tuple[str, str], Any] = {}
         self.quiet = quiet
+        self._told = False
         for note in self._ds.notes:
             self._say(note)
 
@@ -144,7 +161,7 @@ class Explorer:
     @property
     def log(self) -> pd.DataFrame:
         """Every change so far."""
-        return self._ds.log_table().drop(columns=["code"], errors="ignore")
+        return self._ds.log_table().drop(columns=["code", "plain"], errors="ignore")
 
     def __len__(self) -> int:
         return len(self._ds.current)
@@ -223,6 +240,17 @@ class Explorer:
         positions = sorted({p + k for p in item.rows.tolist() for k in range(-context, context + 1) if 0 <= p + k < len(self)})
         return self._ds.current.iloc[positions].copy()
 
+    def report(self, path: str | Path | None = None) -> str:
+        """One page: what a row is, what is wrong, what changed, what is open and what was not checked."""
+        from .report import build
+
+        o = self._cached("overview", lambda: profiling.overview(self._ds.current))
+        text = build(self._ds, o, self._issues())
+        self._say(text)
+        if path is not None:
+            Path(path).expanduser().write_text(text + "\n", encoding="utf-8")
+        return text
+
     # ---------------------------------------------------------------- time
     def _axis(self, time: str | None, by: str | None) -> tuple[str, str | None]:
         df = self._ds.current
@@ -261,17 +289,20 @@ class Explorer:
 
     # ---------------------------------------------------------------- plot
     def plot(self, x: str, y: str | None = None, kind: str | None = None, color: str | None = None, where: str | None = None,
-             log_x: bool = False, log_y: bool = False, indexed: bool = False) -> go.Figure:
-        """Interactive chart. ``kind`` is chosen from the columns unless given.
+             log_x: bool = False, log_y: bool = False, indexed: bool = False, static: bool = False) -> go.Figure | Figure:
+        """Interactive Plotly chart, or matplotlib with ``static=True`` or without Plotly.
+
+        ``kind`` is chosen from the columns unless given.
 
         Kinds: line, scatter, hist, density, box, bar, heatmap. ``where`` filters the
         rows for this chart only; ``indexed`` starts every line at 100. For a box plot,
         ``x`` is the value and ``color`` the grouping column.
         """
-        from . import plots
+        from . import basic, plots
 
         df = self._ds.current
         ops._need(df, [c for c in (x, y, color) if c])
+        plain = self._static(static)
         if where:
             df = ops.query(df, where).df
         numeric = profiling.columns_of(df, profiling.NUMERIC)
@@ -285,6 +316,14 @@ class Explorer:
             raise OperationError(f"A {kind} chart needs x and y.")
         if (kind in ("hist", "density", "box") and x not in numeric) or (kind == "line" and y not in numeric):
             raise OperationError(f"'{y if kind == 'line' else x}' is not numeric. Convert it first, for example with d.clean().")
+        if plain and kind in ("line", "scatter", "hist", "density", "box", "bar", "heatmap", "time"):
+            return {
+                "line": lambda: basic.line(df, x, y, color, log_y, indexed), "scatter": lambda: basic.scatter(df, x, y, color, log_x, log_y),
+                "hist": lambda: basic.histogram(df, x, log_x, log_y, color), "density": lambda: basic.density(df, x, color, log_x),
+                "box": lambda: basic.box(df, x, color, log_y), "bar": lambda: basic.bar(df, x, y, "mean" if y else "count", log_y),
+                "heatmap": lambda: basic.heatmap(df, x, y),
+                "time": lambda: basic.rows_over_time(temporal.counts_over_time(as_datetime(df[x])), x),
+            }[kind]()
         if kind == "line":
             return plots.line(df, x, y, color, log_y, indexed)
         if kind == "scatter":
@@ -304,10 +343,28 @@ class Explorer:
             return plots.rows_over_time(temporal.counts_over_time(as_datetime(df[x])), x)
         raise OperationError(f"Unknown kind {kind!r}. Use line, scatter, hist, density, box, bar or heatmap.")
 
-    def charts(self, show: bool = True) -> list[go.Figure]:
+    def _static(self, wanted: bool = False) -> bool:
+        """Draw with matplotlib? Says so once when Plotly is not installed."""
+        if wanted or _has("plotly"):
+            return wanted
+        if not self._told:
+            self._say("Plotly is not installed, so charts are drawn with matplotlib.")
+            self._told = True
+        return True
+
+    def charts(self, show: bool = True, static: bool = False) -> list[go.Figure | Figure]:
         """A suggested set of charts. ``show=False`` only returns the figures."""
         from . import plots
 
+        if self._static(static):
+            figures = plots.auto_basic(self._ds.current)
+            if show and _in_notebook():
+                from IPython.display import display
+
+                for figure in figures:
+                    display(figure)
+                return []
+            return figures
         items = plots.auto_plots(self._ds.current)
         if show:
             for item in items:
@@ -316,11 +373,12 @@ class Explorer:
             return []
         return [i.figure for i in items]
 
-    def correlation(self, columns: list[str] | None = None, method: str = "spearman") -> go.Figure:
+    def correlation(self, columns: list[str] | None = None, method: str = "spearman", static: bool = False) -> go.Figure | Figure:
         """Correlation heatmap of the numeric columns."""
-        from . import plots
+        from . import basic, plots
 
-        return plots.correlation(self._ds.current, ops._need(self._ds.current, columns) if columns else None, method)
+        chosen = ops._need(self._ds.current, columns) if columns else None
+        return (basic if self._static(static) else plots).correlation(self._ds.current, chosen, method)
 
     def missing(self, view: str = "matrix") -> Figure | None:
         """missingno chart: matrix, bar, heatmap or dendrogram."""
@@ -331,12 +389,50 @@ class Explorer:
         name = view.capitalize()
         if name not in static.MISSINGNO_VIEWS:
             raise OperationError(f"Unknown view {view!r}. Use {', '.join(v.lower() for v in static.MISSINGNO_VIEWS)}.")
+        if not _has("missingno"):
+            return self._basic_missing(name)
         fig, note = static.missing_figure(self._ds.current, name)
         if note:
             self._say(note)
         if fig is not None:
             plt.close(fig)  # Jupyter draws the returned figure; leaving it open would draw it twice
         return fig
+
+    def _basic_missing(self, name: str) -> Figure | None:
+        """The matplotlib versions of the missingno charts."""
+        from . import basic
+
+        if name == "Dendrogram":
+            raise OperationError("The dendrogram needs the missingno library. Run: pip install missingno. Without it, use matrix, bar or heatmap.")
+        share = self._ds.current.isna().mean()
+        if not share.gt(0).any() or name == "Heatmap" and share.between(0, 1, inclusive="neither").sum() < 2:
+            self._say("There is nothing to draw: too few missing values.")
+            return None
+        self._say("missingno is not installed, so this is drawn with matplotlib.")
+        return basic.missing(self._ds.current, name)
+
+    def leaks(self, target: str, time: str | None = None, by: str | None = None) -> pd.DataFrame:
+        """Features worth checking before you predict ``target``: near copies, future values, very high correlation.
+
+        ``time`` is needed to look for future values; the first date column is used if there is one.
+        It lists things to check, not proven problems.
+        """
+        from .leaks import check_leaks
+
+        df = self._ds.current
+        ops._need(df, [c for c in (target, time, by) if c])
+        times = [t for t in profiling.find_time_columns(df) if t != target]
+        used = time or (times[0] if times else None)
+        entities = [e for e in profiling.find_entity_columns(df) if e not in (target, used)]
+        by = by or (entities[0] if entities else None)
+        out = check_leaks(df, target, used, by if used else None)
+        self._say(f"Compared with {target}" + (f", in {used} order" + (f" within each {by}" if by else "") if used else
+                                               ". No date column, so future values were not looked for") + ".")
+        for _, row in out.iterrows():
+            self._say(f"Check this: {row['feature']}. {row['finding'].capitalize()}.")
+        if out.empty:
+            self._say("Nothing stood out. That does not prove that nothing is leaking: combinations of columns and wrong dates are not covered.")
+        return out
 
     # ---------------------------------------------------------------- clean
     def safe_steps(self) -> pd.DataFrame:
@@ -497,14 +593,24 @@ class Explorer:
         self._say(f"Saved {len(self):,} rows to {path}.")
         return path
 
-    def script(self, path: str | Path | None = None) -> str:
-        """Python code that repeats every change; also written to ``path`` if given."""
-        text = self._ds.script()
-        if self._load_code:
+    def script(self, path: str | Path | None = None, plain: bool = False) -> str:
+        """Python code that repeats every change; also written to ``path`` if given.
+
+        ``plain=True`` uses only pandas and numpy, so it runs where qde is not installed.
+        """
+        text = self._ds.plain_script(self._path) if plain else self._ds.script()
+        if not plain and self._load_code:
             text = text.replace('df = load_file("INPUT_FILE")[0].df', self._load_code)
         if path is not None:
             Path(path).expanduser().write_text(text, encoding="utf-8")
         return text
+
+
+def _in_notebook() -> bool:
+    import sys
+
+    shell = sys.modules.get("IPython")
+    return shell is not None and getattr(shell.get_ipython(), "kernel", None) is not None
 
 
 # --------------------------------------------------------------------------- several datasets

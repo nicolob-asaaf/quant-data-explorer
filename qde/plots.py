@@ -8,15 +8,32 @@ min/max method that preserves spikes. Titles say so whenever data was reduced.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
+
+if TYPE_CHECKING:
+    import plotly.graph_objects as go
 
 from .parsing import as_datetime, is_id_name, is_identifier, is_row_number, is_saved_index, name_tokens, safe_nunique
 from .profiling import (
     BOOLEAN, CATEGORICAL, NUMERIC, TEXT, WIDE, columns_of, find_entity_columns, find_time_columns, value_counts,
 )
+
+
+
+class _Plotly:
+    """Imports Plotly the first time a chart needs it."""
+
+    def __getattr__(self, name: str) -> Any:
+        import plotly.graph_objects
+
+        return getattr(plotly.graph_objects, name)
+
+
+if not TYPE_CHECKING:
+    go = _Plotly()
 
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 OTHER = "#b5b5b5"
@@ -148,10 +165,19 @@ def histogram(df: pd.DataFrame, col: str, bins: int | None = None, log_x: bool =
     return fig
 
 
+def smooth_density(values: pd.Series, grid: np.ndarray) -> np.ndarray:
+    """Gaussian kernel density with Scott's bandwidth, computed on a fine histogram."""
+    v = np.asarray(values, dtype="float64")
+    width = max(v.std(ddof=1) * len(v) ** -0.2, 1e-12)
+    counts, edges = np.histogram(v, bins=min(2_000, max(200, len(v))))
+    centers = (edges[:-1] + edges[1:]) / 2
+    used = counts > 0
+    z = (grid[:, None] - centers[used][None, :]) / width
+    return (np.exp(-0.5 * z**2) * counts[used]).sum(axis=1) / (len(v) * width * np.sqrt(2 * np.pi))
+
+
 def distribution(df: pd.DataFrame, col: str, color: str | None = None, log_x: bool = False) -> go.Figure:
     """Smoothed density (KDE), per group if asked."""
-    from scipy.stats import gaussian_kde
-
     fig, notes = go.Figure(), []
     groups = _color_groups(df, color, 5) if color else [("", np.ones(len(df), bool), BLUE)]
     everything = _finite(df[col])
@@ -172,7 +198,7 @@ def distribution(df: pd.DataFrame, col: str, color: str | None = None, log_x: bo
         v = v.sample(20_000, random_state=0) if len(v) > 20_000 else v
         inside = v[(v >= lo) & (v <= hi)]
         base = inside if inside.nunique() >= 3 else v
-        density = gaussian_kde(np.log(base) if log_x else base)(np.log(grid) if log_x else grid)
+        density = smooth_density(np.log(base) if log_x else base, np.log(grid) if log_x else grid)
         fig.add_scatter(x=grid, y=density, mode="lines", name=label, line={"width": 2, "color": shade},
                         fill=None if color else "tozeroy", fillcolor="rgba(37,125,224,0.12)",
                         hovertemplate="%{x:.5g}<br>density %{y:.3g}<extra>" + label + "</extra>")
@@ -519,6 +545,32 @@ def auto_plots(df: pd.DataFrame, limit: int = 8) -> list[AutoPlot]:
     for col in cats[:2]:
         out.append(AutoPlot(f"Categories of {col}", "Balance between groups, and odd spellings.", bar(df, col)))
     return out[:limit]
+
+
+def auto_basic(df: pd.DataFrame) -> list[Any]:
+    """A shorter automatic set in matplotlib."""
+    from . import basic
+
+    if df.empty:
+        return []
+    df = df.iloc[:, :WIDE]
+    times, main, measures = find_time_columns(df), main_measure(df), measure_columns(df)
+    entity = next((e for e in find_entity_columns(df) if value_counts(df[e]).median() >= 5), None)
+    out = []
+    if main:
+        log = _spiky(df[main])
+        if times:
+            out.append(basic.line(df, times[0], main, entity, log_y=log))
+        out.append(basic.histogram(df, main, log_x=log, clip=not log))
+        if entity and safe_nunique(df[entity]) <= 20:
+            out.append(basic.box(df, main, entity, log_y=log))
+    if len(measures) > 1:
+        out.append(basic.correlation(df, measures))
+    if df.isna().to_numpy().any():
+        out.append(basic.missing(df, "Matrix"))
+    cats = [c for c in columns_of(df, CATEGORICAL, BOOLEAN) if 2 <= safe_nunique(df[c]) <= 50 and c not in times]
+    out += [basic.bar(df, c) for c in cats[:2]]
+    return out
 
 
 def text_or_category_columns(df: pd.DataFrame, max_unique: int = 200) -> list[str]:

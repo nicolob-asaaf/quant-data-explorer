@@ -336,12 +336,13 @@ def _export(ds: Dataset) -> None:
     st.subheader("Cleaning log")
     if ds.log:
         log = ds.log_table()
-        st.dataframe(log.drop(columns="code"), width="stretch", hide_index=True)
+        st.dataframe(log.drop(columns=["code", "plain"]), width="stretch", hide_index=True)
         st.caption(f"Original: {len(ds.original):,} rows × {ds.original.shape[1]} columns. Now: {len(df):,} × {df.shape[1]}. "
                    "The original is kept unchanged.")
         a, b, c = st.columns(3)
         a.download_button("Log (CSV)", to_csv_bytes(log), f"{ds.name}_log.csv", "text/csv", icon=":material/download:")
         b.download_button("Steps as Python script", ds.script().encode(), f"{ds.name}_cleaning.py", "text/x-python", icon=":material/code:")
+        b.download_button("The same in plain pandas", ds.plain_script().encode(), f"{ds.name}_plain.py", "text/x-python", icon=":material/code:")
         with c.popover("Reset to original"):
             st.write("This removes every step. It cannot be undone.")
             if st.button("Reset", type="primary", key="export:reset"):

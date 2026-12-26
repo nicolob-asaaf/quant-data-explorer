@@ -36,7 +36,7 @@ def add_dataset(name: str, df: pd.DataFrame, notes: list[str] | None = None, act
 
 def add_tables(tables: list[LoadedTable]) -> None:
     for i, t in enumerate(tables):
-        add_dataset(t.name, t.df, t.notes, activate=i == 0)
+        add_dataset(t.name, t.df, t.notes, activate=i == 0).plain_load = t.plain
 
 
 def flash(message: str) -> None:

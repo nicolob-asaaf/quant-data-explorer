@@ -29,6 +29,39 @@ from .profiling import (
 )
 
 ERROR, REVIEW, INFO = "Likely error", "Needs review", "Good to know"
+#: Why each kind of finding matters. Shown with every finding.
+WHY = {
+    "Missing values": "Averages and models silently skip or drop these rows.",
+    "Empty columns": "They add nothing and make row-wise drops delete everything.",
+    "Blank rows": "They count as observations but hold no information.",
+    "Placeholder for missing": "The code is treated as a real number or category and distorts every statistic.",
+    "Summary rows": "A total among the rows doubles sums and distorts averages.",
+    "Saved row numbers": "It can look predictive when the file is sorted.",
+    "Duplicate rows": "Repeated rows count twice and can sit in both train and test.",
+    "Copies hidden by an identifier": "The same event counts twice, and copies can sit in both train and test.",
+    "Duplicate identifiers": "Joins on this key multiply rows, and one of the records may be outdated.",
+    "Rows that belong together": "A random split puts almost the same row in train and test, so the test score looks too good.",
+    "Unit errors": "One value 100 times too large outweighs years of normal ones, and creates two false returns.",
+    "Publication delay": "A backtest would use values that nobody had yet.",
+    "Invalid data type": "Text cannot be summed or compared, and dates as text sort alphabetically.",
+    "Inconsistent date formats": "Text sorts and joins wrongly, and some dates may be read as another day.",
+    "Ambiguous dates": "A wrong guess moves values to another month without any error message.",
+    "Impossible values": "At least one of the values is wrong, and what is computed from it is too.",
+    "Outliers": "A few values can decide a mean, a correlation or a regression.",
+    "Unexpected categories": "A typo becomes its own group with almost no rows.",
+    "Inconsistent formatting": "The same thing is counted as two groups, and joins miss it.",
+    "Constant columns": "It cannot explain any difference between rows.",
+    "Almost constant columns": "A model may memorise the few exceptions.",
+    "Duplicated columns": "It adds no information and makes regressions unstable.",
+    "Potentially duplicated columns": "Together they carry the information of one and make regressions unstable.",
+    "Chronological order": "Differences, lags and forward fills are wrong in unsorted data.",
+    "Missing time intervals": "A return across a gap covers several periods.",
+    "Unexpected weekend rows": "They may belong to another day.",
+    "Missing dates by identifier": "Series of different length do not line up when compared.",
+    "Many columns": "Problems in the other columns may have been missed.",
+    "Check failed": "This kind of problem was not looked for.",
+}
+
 SEVERITY_ORDER = {ERROR: 0, REVIEW: 1, INFO: 2}
 MAX_ROWS_KEPT = 2_000
 
@@ -82,7 +115,7 @@ def check_missing(ctx: Context) -> list[Issue]:
     empty = [c for c in counts.index if counts[c] == n]
     if empty:
         issues.append(Issue("Empty columns", ERROR, empty, n, f"{len(empty)} column(s) hold no values at all.",
-                            "Remove them, unless the source should have filled them."))
+                            "Remove them, unless the source should have filled them.", ", ".join(map(str, empty[:5]))))
     partial = counts[counts < n]
     if len(partial):
         mask = df[list(partial.index)].isna().any(axis=1)
@@ -98,7 +131,7 @@ def check_missing(ctx: Context) -> list[Issue]:
     blank_rows = df.isna().all(axis=1)
     if blank_rows.any():
         issues.append(Issue("Blank rows", ERROR, [], int(blank_rows.sum()), "Rows with no values in any column.",
-                            "Remove them.", rows=_pos(blank_rows)))
+                            "Remove them.", f"row {df.index[_pos(blank_rows)[0]]}", _pos(blank_rows)))
     return issues
 
 
@@ -191,6 +224,19 @@ def duplicates_are_justified(df: pd.DataFrame, times: list[str] | None = None) -
     return False, "No identifier shows that the copies are the same record."
 
 
+def _first_pair(df: pd.DataFrame, dup: np.ndarray) -> list:
+    """Row labels of the first duplicate and the row it repeats."""
+    at = int(np.flatnonzero(dup)[0])
+    row = df.iloc[[at]].astype(str)
+    earlier = df.iloc[:at]
+    same = np.ones(at, dtype=bool)
+    for col in df.columns:
+        same &= (earlier[col].astype(str) == row[col].iloc[0]).to_numpy(dtype=bool, na_value=True)
+        if same.sum() <= 1:
+            break
+    return [df.index[int(np.flatnonzero(same)[0])], df.index[at]] if same.any() else [df.index[at]]
+
+
 def check_duplicate_rows(ctx: Context) -> list[Issue]:
     if not ctx.dup.any():
         return []
@@ -199,7 +245,7 @@ def check_duplicate_rows(ctx: Context) -> list[Issue]:
     return [Issue("Duplicate rows", ERROR if ok else REVIEW, list(ctx.df.columns), int(ctx.dup.sum()),
                   f"{int(ctx.dup.sum()):,} rows repeat an earlier row in every column. {why}",
                   "Keep the first copy." if ok else "Ask whether repeats can be real before removing them.",
-                  rows=_pos(every), meta={"justified": ok})]
+                  f"rows {', '.join(map(str, _first_pair(ctx.df, ctx.dup)))} are identical", _pos(every), meta={"justified": ok})]
 
 
 def check_hidden_copies(ctx: Context) -> list[Issue]:
@@ -351,7 +397,7 @@ def check_types(ctx: Context) -> list[Issue]:
             else:
                 extra = " Some values have a % sign and others do not." if p.percent == "mixed" else ""
                 issues.append(Issue(
-                    "Invalid data type", REVIEW if p.leading_zeros or extra else ERROR, [col], p.n_ok,
+                    "Invalid data type", REVIEW if p.leading_zeros or extra else INFO, [col], p.n_ok,
                     f"`{col}` holds numbers stored as text.{extra}"
                     + (" Leading zeros suggest a code, not a quantity." if p.leading_zeros else ""),
                     "Keep as text if it is a code." if p.leading_zeros else "Convert to a number.",
@@ -394,8 +440,8 @@ def check_dates(ctx: Context) -> list[Issue]:
                 f"`{col}` mixes {len(p.formats)} date formats ({listing}).",
                 "Convert to a datetime, which removes the difference.", _ex(p.examples), meta={"to": "datetime"}))
         elif not (p.conflict or p.ambiguous):
-            issues.append(Issue("Invalid data type", ERROR, [col], p.n_ok, f"`{col}` holds dates stored as text.",
-                                "Convert to a datetime.", _ex(s.dropna().head(3)), meta={"to": "datetime"}))
+            issues.append(Issue("Invalid data type", INFO, [col], p.n_ok, f"`{col}` holds dates stored as text, as in every CSV file.",
+                                "Convert to a datetime: d.clean() does it.", _ex(s.dropna().head(3)), meta={"to": "datetime"}))
         if p.n_failed:
             bad = p.values.isna() & s.notna() & ~s.isin([t for t in s.dropna().unique() if isinstance(t, str) and
                                                         t.strip().lower() in NULL_TOKENS | SOFT_NULL_TOKENS])
@@ -618,7 +664,7 @@ def check_summary_rows(ctx: Context) -> list[Issue]:
     numbers = [c for c in ctx.df.columns if is_saved_index(ctx.df[c], c)]
     if numbers:
         issues.append(Issue("Saved row numbers", INFO, numbers, n, "The column only counts the rows, probably a saved index.",
-                            "Remove it."))
+                            "Remove it.", ", ".join(map(str, numbers[:3]))))
     return issues
 
 
@@ -778,7 +824,7 @@ def check_duplicate_columns(ctx: Context) -> list[Issue]:
         return issues
     for a, b in identical_columns(df) if ctx.copies else []:
         issues.append(Issue("Duplicated columns", ERROR, [a, b], len(df), f"`{b}` is identical to `{a}`.",
-                            f"Drop `{b}`."))
+                            f"Drop `{b}`.", f"{a} = {b} in every row"))
     numeric = [c for c, k in ctx.kinds.items() if k == NUMERIC and c not in ctx.copies
                and safe_nunique(df[c]) > 10][:60]
     if len(numeric) > 1:
@@ -789,7 +835,7 @@ def check_duplicate_columns(ctx: Context) -> list[Issue]:
         for i, j in zip(*np.where(np.triu(corr, 1) > 0.999999)):
             issues.append(Issue("Potentially duplicated columns", INFO, [numeric[i], numeric[j]], len(df),
                                 f"`{numeric[j]}` is an exact linear function of `{numeric[i]}`, "
-                                "such as the same quantity in another unit.", "Keep one, once you know the relation."))
+                                "such as the same quantity in another unit.", "Keep one, once you know the relation.", f"{numeric[i]} and {numeric[j]}"))
     return issues
 
 
@@ -803,7 +849,8 @@ def check_time_axis(ctx: Context) -> list[Issue]:
     if not ordered and (entity or len(ctx.df) >= 30):
         issues.append(Issue("Chronological order", INFO, [col], r.out_of_order,
                             f"Rows are not in time order{f' within each `{entity}`' if entity else ''}.",
-                            "Sort before any shift, difference or forward fill.",))
+                            "Sort before any shift, difference or forward fill.",
+                            f"{r.out_of_order:,} step(s) backwards in time"))
     gaps = r.unexplained
     if len(gaps):
         issues.append(Issue("Missing time intervals", REVIEW, [col], int(gaps["missing"].sum()),
@@ -816,7 +863,7 @@ def check_time_axis(ctx: Context) -> list[Issue]:
         ts = as_datetime(ctx.df[col])
         issues.append(Issue("Unexpected weekend rows", REVIEW, [col], r.weekend_rows,
                             "Weekday data with a few Saturday or Sunday rows.",
-                            "Often a wrong date or a time-zone shift.", rows=_pos(ts.dt.day_of_week >= 5)))
+                            "Often a wrong date or a time-zone shift.", _ex(ts[ts.dt.day_of_week >= 5].head(3)), _pos(ts.dt.day_of_week >= 5)))
     if entity:
         cover = temporal.coverage(ctx.df, col, entity)
         holes = cover[(cover["missing"] > 0) & (cover["coverage %"] < 99.9)]
@@ -844,13 +891,27 @@ def run_checks(df: pd.DataFrame) -> list[Issue]:
         return []
     if df.shape[1] > WIDE:
         return _run_wide(df)
-    column_kinds = kinds(df)
-    ctx = Context(
-        df, column_kinds, find_time_columns(df), find_entity_columns(df),
-        {c: infer_text_type(df[c]) for c in df.columns if is_text(df[c])}, duplicate_mask(df),
-        {b for _, b in identical_columns(df)},
-    )
-    issues = [issue for check in CHECKS for issue in check(ctx)]
+    issues: list[Issue] = []
+    ctx = Context(df, {}, [], [], {}, np.zeros(len(df), dtype=bool))
+
+    def attempt(name: str, make: Callable[[], object]) -> object:
+        """Run one part. If it breaks, say so in the findings and carry on with the others."""
+        try:
+            return make()
+        except Exception as exc:  # any surprise in the data must not hide the other findings
+            issues.append(Issue("Check failed", REVIEW, [], 0, f"{name}: {type(exc).__name__}: {' '.join(str(exc).split())[:200]}",
+                                "Look at this aspect by hand.", name))
+            return None
+
+    ctx.kinds = attempt("column types", lambda: kinds(df)) or {}  # type: ignore[assignment]
+    ctx.times = attempt("date columns", lambda: find_time_columns(df)) or []  # type: ignore[assignment]
+    ctx.entities = attempt("identifiers", lambda: find_entity_columns(df)) or []  # type: ignore[assignment]
+    ctx.inferred = attempt("text columns", lambda: {c: infer_text_type(df[c]) for c in df.columns if is_text(df[c])}) or {}  # type: ignore[assignment]
+    dup = attempt("duplicate rows", lambda: duplicate_mask(df))
+    ctx.dup = ctx.dup if dup is None else dup  # type: ignore[assignment]
+    ctx.copies = attempt("identical columns", lambda: {b for _, b in identical_columns(df)}) or set()  # type: ignore[assignment]
+    for check in CHECKS:
+        issues += attempt(check.__name__.removeprefix("check_").replace("_", " "), lambda c=check: c(ctx)) or []  # type: ignore[operator, misc]
     return sorted(issues, key=lambda i: SEVERITY_ORDER[i.severity])
 
 
@@ -862,7 +923,7 @@ def _run_wide(df: pd.DataFrame) -> list[Issue]:
     ctx = Context(df, {}, [], [], {}, np.zeros(len(df), dtype=bool))
     note = Issue("Many columns", INFO, [], df.shape[1],
                  f"{df.shape[1]:,} columns: missing values were counted in all of them, the other checks looked at {len(keep)} "
-                 "evenly spaced ones.", "Select the columns you need, or transpose or unpivot the table.")
+                 "evenly spaced ones.", "Select the columns you need, or transpose or unpivot the table.", f"{df.shape[1]:,} columns")
     return sorted([*check_missing(ctx), *part, note], key=lambda i: SEVERITY_ORDER[i.severity])
 
 
@@ -882,7 +943,7 @@ def summarize(issues: list[Issue], limit: int = 4) -> list[Issue]:
                                 "examples": [i.examples for i in group], "finding": [i.message.replace("`", "") for i in group]})
         out.append(Issue(check, severity, columns, sum(i.count for i in group),
                          f"The same finding in {len(group)} columns or pairs. The first: {group[0].message}", group[0].treatment,
-                         "", rows, details.sort_values("observations", ascending=False, kind="stable").reset_index(drop=True)))
+                         group[0].examples, rows, details.sort_values("observations", ascending=False, kind="stable").reset_index(drop=True)))
     return out
 
 
@@ -893,4 +954,5 @@ def issues_table(issues: list[Issue], n_rows: int) -> pd.DataFrame:
         "columns": ", ".join(map(str, i.columns[:4])) + (f" +{len(i.columns) - 4}" if len(i.columns) > 4 else ""),
         "observations": i.count, "% of rows": round(100 * (i.meta.get("rows_affected", i.count)) / max(n_rows, 1), 2),
         "examples": i.examples, "recommended treatment": i.treatment.replace("`", ""), "explanation": i.message.replace("`", ""),
+        "why it matters": WHY.get(i.check, ""),
     } for i in issues])

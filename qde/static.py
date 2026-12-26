@@ -6,10 +6,8 @@ import io
 import warnings
 
 import matplotlib.pyplot as plt
-import missingno as msno
 import numpy as np
 import pandas as pd
-import seaborn as sns
 from matplotlib.figure import Figure
 
 from .plots import BLUE, measure_columns
@@ -50,6 +48,8 @@ def missing_figure(df: pd.DataFrame, view: str = "Matrix", max_rows: int = 5_000
     size = {"Matrix": (11, 4.6), "Bar": (11, 4.2), "Heatmap": (max(5, 0.7 * len(varying) + 3), max(3.5, 0.5 * len(varying) + 2)),
             "Dendrogram": (11, 4.2)}[view]
     common = {"figsize": size, "fontsize": 9}
+    import missingno as msno
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if view == "Matrix":
@@ -65,6 +65,8 @@ def missing_figure(df: pd.DataFrame, view: str = "Matrix", max_rows: int = 5_000
 
 def quick_look(df: pd.DataFrame, max_columns: int = 6) -> Figure:
     """One page for a report: histograms with density and a correlation heatmap."""
+    import seaborn as sns
+
     cols = measure_columns(df)[:max_columns]
     if not cols:
         fig, ax = plt.subplots(figsize=(6, 2))

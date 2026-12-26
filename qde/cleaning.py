@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from . import operations as ops
+from . import plain
 from .operations import OpResult
 from .parsing import NULL_TOKENS, infer_text_type, is_text, parse_boolean, parse_datetime, parse_numeric
 from .profiling import CATEGORICAL, column_kind
@@ -37,6 +38,12 @@ df = load_file("INPUT_FILE")[0].df
 '''
 
 
+def _one_line(text: str, limit: int) -> str:
+    """Text for a comment. Line breaks in the data must never end the comment."""
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 @dataclass
 class LogEntry:
     step: int
@@ -48,6 +55,7 @@ class LogEntry:
     rows_after: int
     cells_changed: int
     code: str
+    plain: str = ""
 
 
 @dataclass
@@ -114,6 +122,7 @@ class Dataset:
     version: str = field(default_factory=lambda: uuid.uuid4().hex)
     _undo: list[tuple[pd.DataFrame, str]] = field(default_factory=list)
     max_undo: int = 25
+    plain_load: str = ""  # plain pandas code that reads the file, with YOUR_FILE as its path
 
     def __post_init__(self) -> None:
         self.current = self.original.copy(deep=False)
@@ -123,7 +132,7 @@ class Dataset:
         change = compare_versions(self.current, result.df)
         entry = LogEntry(len(self.log) + 1, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), mode, result.message,
                          ", ".join(map(str, result.columns[:8])), len(self.current), len(result.df),
-                         change.total_cells, result.code)
+                         change.total_cells, result.code, result.plain or result.code)
         self._undo.append((self.current, self.version))
         del self._undo[: -self.max_undo]
         self.current, self.version = result.df, uuid.uuid4().hex
@@ -152,8 +161,20 @@ class Dataset:
     def script(self, source: str = "INPUT_FILE") -> str:
         """Python script that repeats every logged step."""
         parts = [SCRIPT_HEADER.replace("INPUT_FILE", source)]
-        parts += [f"# {e.step}. [{e.mode}] {e.action}\n{e.code}\n" for e in self.log]
+        parts += [f"# {e.step}. [{e.mode}] {_one_line(e.action, 400)}\n{e.code}\n" for e in self.log]
         return "\n".join(parts) + '\ndf.to_csv("cleaned.csv", index=False)\n'
+
+    def plain_script(self, path: str = "YOUR_FILE") -> str:
+        """The same steps with nothing but pandas and numpy, one comment per step."""
+        load = self.plain_load or "df = pd.read_csv('YOUR_FILE', low_memory=False)"
+        body = [f"# Read the data\n{load.replace(repr('YOUR_FILE'), repr(path))}\n"]
+        body += [f"# {e.step}. {_one_line(e.action, 140)}\n{e.plain}\n" for e in self.log]
+        body.append(f"# Check: the same size as in the exploration\nassert df.shape == {self.current.shape!r}\n"
+                    "df.to_csv(\"cleaned.csv\", index=False)\n")
+        text = "\n".join(body)
+        imports = [f"import {m}" for m in ("gzip", "json") if f"{m}." in text]
+        imports += (["import numpy as np"] if "np." in text else []) + ["import pandas as pd"]
+        return "# Cleaning steps in plain pandas\n" + "\n".join(imports) + "\n\n" + text
 
 
 # --------------------------------------------------------------------------- safe cleaning
@@ -199,7 +220,8 @@ def _drop_blank(df: pd.DataFrame) -> OpResult:
 def _spaces(col: str) -> Callable[[pd.DataFrame], OpResult]:
     def run(df: pd.DataFrame) -> OpResult:
         out = ops._with(df, **{col: normalize_text(df[col])})
-        return OpResult(out, f"Trimmed spaces in {col}.", f"df[{col!r}] = normalize_text(df[{col!r}])", [col])
+        return OpResult(out, f"Trimmed spaces in {col}.", f"df[{col!r}] = normalize_text(df[{col!r}])", [col],
+                        plain.tidy_text(df[col]))
     return run
 
 
@@ -208,7 +230,8 @@ def _casing(col: str, mapping: dict[str, str]) -> Callable[[pd.DataFrame], OpRes
         out = ops._with(df, **{col: normalize_text(df[col], mapping)})
         shown = ", ".join(f"{k!r} → {v!r}" for k, v in list(mapping.items())[:4])
         return OpResult(out, f"Unified capitals in {col}: {shown}.",
-                        f"df[{col!r}] = normalize_text(df[{col!r}], {mapping!r})", [col])
+                        f"df[{col!r}] = normalize_text(df[{col!r}], {mapping!r})", [col],
+                        plain.tidy_text(df[col], mapping))
     return run
 
 

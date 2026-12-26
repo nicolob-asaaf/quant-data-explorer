@@ -14,6 +14,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
+from . import plain
 from .parsing import as_datetime, is_text, parse_boolean, parse_numeric, time_key
 
 
@@ -27,6 +28,7 @@ class OpResult:
     message: str
     code: str
     columns: list[str] = field(default_factory=list)
+    plain: str = ""  # the same step without qde helpers, when `code` uses one
 
 
 def _need(df: pd.DataFrame, cols: list[str] | str | None) -> list[str]:
@@ -206,7 +208,8 @@ def sort_rows(df: pd.DataFrame, by: list[str], ascending: bool | list[bool] = Tr
     except TypeError as exc:
         raise OperationError("The column mixes types that cannot be ordered. Convert it first.") from exc
     return OpResult(out, f"Sorted by {', '.join(cols)}.",
-                    f"df = df.sort_values({cols!r}, ascending={ascending!r}, kind='stable', key=time_key)", cols)
+                    f"df = df.sort_values({cols!r}, ascending={ascending!r}, kind='stable', key=time_key)", cols,
+                    plain.sorting(df, cols, ascending))
 
 
 def create_column(df: pd.DataFrame, name: str, expression: str) -> OpResult:
@@ -282,14 +285,18 @@ def transform(df: pd.DataFrame, column: str, how: str, by: str | None = None, or
             values = getattr(source, method)(**kwargs)
         except TypeError as exc:
             raise OperationError(f"'{how}' does not apply to '{column}' ({s.dtype}).") from exc
-        code += f".{method}({', '.join(f'{k}={v}' for k, v in kwargs.items())})"
+        call = f".{method}({', '.join(f'{k}={v}' for k, v in kwargs.items())})"
+        first, rows = plain.ordered(df, order)
+        simple = rows + (f".groupby({by!r}, observed=True)[{column!r}]" if by else f"[{column!r}]") + call
+        code += call
         if not df.index.is_unique:
             raise OperationError("Row labels repeat; save the data as a new dataset first.")
     else:
         raise OperationError(f"Unknown transformation: {how}.")
     new = (name or "").strip() or f"{column}_{suffix}"
     context = (f" within {by}" if by and how in _ORDERED else "") + (f", ordered by {order}" if order and how in _ORDERED else "")
-    return OpResult(_with(df, **{new: values}), f"Added {new}: {how} of {column}{context}.", f"df[{new!r}] = {code}", [new])
+    return OpResult(_with(df, **{new: values}), f"Added {new}: {how} of {column}{context}.", f"df[{new!r}] = {code}", [new],
+                    f"{first}df[{new!r}] = {simple}" if how in _ORDERED else "")
 
 
 # --------------------------------------------------------------------------- types and values
@@ -301,7 +308,7 @@ def convert_type(df: pd.DataFrame, column: str, to: str, dayfirst: bool | None =
     _need(df, column)
     s = df[column]
     before = int(s.isna().sum())
-    code = f"df[{column!r}] = "
+    code, simple = f"df[{column!r}] = ", ""
     if to in ("number", "integer"):
         if is_text(s):
             values, call = parse_numeric(s).values, f"parse_numeric(df[{column!r}]).values"
@@ -314,10 +321,14 @@ def convert_type(df: pd.DataFrame, column: str, to: str, dayfirst: bool | None =
             if not np.isfinite(real).all() or (real != real.round()).any():
                 raise OperationError(f"'{column}' has decimals or infinite values, so it cannot become an integer.")
             values, call = values.astype("Int64"), f"{call}.astype('Int64')"
+        if is_text(s):
+            simple = plain.numbers(s, values)
         code += call
     elif to == "datetime":
         values = as_datetime(s, dayfirst=dayfirst)
         code += f"as_datetime(df[{column!r}], dayfirst={dayfirst})"
+        if s.notna().any() and values.notna().any():
+            simple = plain.dates(s, dayfirst)
         if s.notna().any() and values.isna().all():
             raise OperationError(f"No value in '{column}' could be read as a date.")
     elif to == "text":
@@ -334,11 +345,12 @@ def convert_type(df: pd.DataFrame, column: str, to: str, dayfirst: bool | None =
             if parsed is None:
                 raise OperationError(f"'{column}' is not a plain yes/no or true/false column.")
             values, code = parsed, code + f"parse_boolean(df[{column!r}])"
+            simple = plain.booleans(s, values)
     else:
         raise OperationError(f"Unknown type: {to}.")
     lost = int(values.isna().sum()) - before
     note = f" {lost:,} value(s) could not be read and are now missing." if lost > 0 else ""
-    return OpResult(_with(df, **{column: values}), f"Converted {column} from {s.dtype} to {values.dtype}.{note}", code, [column])
+    return OpResult(_with(df, **{column: values}), f"Converted {column} from {s.dtype} to {values.dtype}.{note}", code, [column], simple)
 
 
 def replace_values(df: pd.DataFrame, column: str, mapping: dict[object, object]) -> OpResult:
@@ -377,6 +389,8 @@ def fill_missing(df: pd.DataFrame, columns: list[str], method: str, value: objec
     if not df.index.is_unique:
         raise OperationError("Row labels repeat; save the data as a new dataset first.")
     out, codes, filled = df.copy(deep=False), [], 0
+    simple: list[str] = []
+    first, rows = plain.ordered(df, order if method in ("forward fill", "backward fill", "interpolate") else None)
     directional = {"forward fill": "ffill", "backward fill": "bfill"}
     for col in cols:
         if col in (by, order):
@@ -425,11 +439,13 @@ def fill_missing(df: pd.DataFrame, columns: list[str], method: str, value: objec
             raise OperationError(f"Unknown method: {method}.")
         out[col] = values
         codes.append(f"{ref} = {code}")
+        simple.append(f"{ref} = {code}".replace(f"df.sort_values({order!r}, kind='stable', key=time_key)", rows))
         filled += int(s.isna().sum() - out[col].isna().sum())
     left = int(out[cols].isna().sum().sum())
+    same = first + "\n".join(simple)
     context = (f" within {by}" if by else "") + (f", ordered by {order}" if order else "")
     return OpResult(out, f"Filled {filled:,} missing value(s) in {', '.join(cols)} using {method}{context}. "
-                         f"{left:,} remain missing.", "\n".join(codes), cols)
+                         f"{left:,} remain missing.", "\n".join(codes), cols, same)
 
 
 def drop_missing(df: pd.DataFrame, columns: list[str], how: str = "any") -> OpResult:
@@ -492,18 +508,20 @@ def handle_outliers(df: pd.DataFrame, column: str, action: str, by: str | None =
     head = (f"lo, hi = {call}\nmask = ((df[{column!r}].astype('float64') < lo) | "
             f"(df[{column!r}].astype('float64') > hi)) & (hi > lo)\n")
     count, where = int(mask.sum()), f" within {by}" if by else ""
+    simple = plain.fences(df[column], by, k) + "\n"
     if action == "flag":
         name = f"{column}_outlier"
         return OpResult(_with(df, **{name: mask}), f"Added {name}, true for {count:,} rows{where}. No value changed.",
-                        head + f"df[{name!r}] = mask", [name])
+                        head + f"df[{name!r}] = mask", [name], simple + f"df[{name!r}] = mask")
     if action == "set missing":
         return OpResult(_with(df, **{column: df[column].mask(mask)}), f"Set {count:,} extreme values of {column}{where} to missing.",
-                        head + f"df[{column!r}] = df[{column!r}].mask(mask)", [column])
+                        head + f"df[{column!r}] = df[{column!r}].mask(mask)", [column],
+                        simple + f"df[{column!r}] = df[{column!r}].mask(mask)")
     if action == "cap":
         capped = s.where(~mask, np.where(s < lo, lo, hi))
         return OpResult(_with(df, **{column: capped}), f"Capped {count:,} extreme values of {column}{where}.",
                         head + f"s = df[{column!r}].astype('float64')\ndf[{column!r}] = s.where(~mask, np.where(s < lo, lo, hi))",
-                        [column])
+                        [column], simple + f"df[{column!r}] = values.where(~mask, np.where(values < low, low, high))")
     raise OperationError(f"Unknown action: {action}.")
 
 

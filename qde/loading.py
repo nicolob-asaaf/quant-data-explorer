@@ -38,6 +38,7 @@ class LoadedTable:
     name: str
     df: pd.DataFrame
     notes: list[str] = field(default_factory=list)
+    plain: str = ""  # plain pandas code that gives the same table, with YOUR_FILE as path
 
 
 def _read_bytes(source: str | Path | bytes | BinaryIO) -> bytes:
@@ -52,7 +53,7 @@ def _read_bytes(source: str | Path | bytes | BinaryIO) -> bytes:
     return source.read()
 
 
-def nested_to_text(df: pd.DataFrame, notes: list[str] | None = None) -> pd.DataFrame:
+def nested_to_text(df: pd.DataFrame, notes: list[str] | None = None, code: list[str] | None = None) -> pd.DataFrame:
     """Store lists, dictionaries and arrays inside cells as text, because they cannot be compared or grouped."""
     nested = [c for c in df.columns if df[c].dtype == object
               and df[c].dropna().map(lambda v: isinstance(v, (list, dict, set, np.ndarray))).any()]
@@ -60,11 +61,14 @@ def nested_to_text(df: pd.DataFrame, notes: list[str] | None = None) -> pd.DataF
         df = df.assign(**{c: df[c].map(lambda v: v if v is None else str(v)) for c in nested})
         if notes is not None:
             notes.append(f"Nested values were turned into text: {', '.join(nested)}.")
+        if code is not None:
+            code += [f"df[{c!r}] = df[{c!r}].map(lambda v: v if v is None else str(v))  # lists become text" for c in nested]
     return df
 
 
-def _tidy(df: pd.DataFrame, notes: list[str]) -> pd.DataFrame:
-    """Plain row numbers as index, and unique text column names."""
+def _tidy(df: pd.DataFrame, notes: list[str], code: list[str] | None = None) -> pd.DataFrame:
+    """Plain row numbers as index, and unique text column names. ``code`` collects the same steps as pandas code."""
+    code = [] if code is None else code
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = ["_".join(str(p) for p in c if str(p)) for c in df.columns]
         notes.append("Multi-level column headers were joined with underscores.")
@@ -73,8 +77,10 @@ def _tidy(df: pd.DataFrame, notes: list[str]) -> pd.DataFrame:
             notes.append(f"The stored index {[n for n in df.index.names]} was turned into regular columns.")
             taken = [n for n in df.index.names if n in df.columns]
             df = df.reset_index(drop=bool(taken))
+            code.append(f"df = df.reset_index({'drop=True' if taken else ''})")
         else:
             df = df.reset_index(drop=True)
+            code.append("df = df.reset_index(drop=True)")
     names, seen = [], set()
     for col in map(str, df.columns):
         new, i = col, 1
@@ -82,8 +88,10 @@ def _tidy(df: pd.DataFrame, notes: list[str]) -> pd.DataFrame:
             new, i = f"{col}.{i}", i + 1
         seen.add(new)
         names.append(new)
+    if names != list(df.columns):
+        code.append(f"df.columns = {names!r}")
     df.columns = names
-    return nested_to_text(df, notes)
+    return nested_to_text(df, notes, code)
 
 
 def _decode(raw: bytes) -> tuple[str, str]:
@@ -175,7 +183,8 @@ def _next_width(rows: list[list[str]], i: int) -> int:
     return len(rows[i + 1]) if i + 1 < len(rows) else 0
 
 
-def read_text_table(raw: bytes, delimiter: str | None = None, header_row: int | str | None = AUTO) -> tuple[pd.DataFrame, list[str]]:
+def read_text_table(raw: bytes, delimiter: str | None = None, header_row: int | str | None = AUTO,
+                    code: list[str] | None = None) -> tuple[pd.DataFrame, list[str]]:
     """Read delimited text.
 
     ``header_row`` is the 0-based line that holds the column names, ``None`` for a file
@@ -248,6 +257,7 @@ def read_text_table(raw: bytes, delimiter: str | None = None, header_row: int | 
                 df = pd.read_csv(io.BytesIO(raw), low_memory=False, dtype=keep_text or None,
                                  on_bad_lines="warn", **kwargs)
             skipped = sum(len(re.findall(r"Skipping line", str(w.message))) for w in caught)
+            kwargs["on_bad_lines"] = "skip"
             notes.append(f"WARNING: {skipped or 'Some'} malformed line(s) had too many fields and were skipped.")
     except pd.errors.EmptyDataError as exc:
         raise LoadError("The file has no columns to read.") from exc
@@ -258,8 +268,20 @@ def read_text_table(raw: bytes, delimiter: str | None = None, header_row: int | 
                      "became 'unnamed_…' columns. Check that the names line up.")
         df.index.names = [f"unnamed_{i}" for i in range(df.index.nlevels)]
         df = df.reset_index()
+        extra = f"df.index.names = {list(df.columns[:df.shape[1] - len(header)])!r}\ndf = df.reset_index()"
+    else:
+        extra = ""
+    if code is not None:
+        shown = {k: v for k, v in kwargs.items() if not (k == "sep" and v == "," or k == "header" and v == 0 or k == "skiprows" and not v
+                                                         or k == "encoding" and v == "utf-8-sig" and raw[:3] != b"\xef\xbb\xbf")}
+        options = "".join(f", {k}={v!r}" for k, v in shown.items())
+        options += f", dtype={{{', '.join(f'{c!r}: str' for c in keep_text)}}}" if keep_text else ""
+        code.append(f"df = pd.read_csv('YOUR_FILE'{options}, low_memory=False)")
+        code += [extra] if extra else []
     if not named:
         df.columns = [f"col_{i}" for i in range(df.shape[1])]
+        if code is not None:
+            code.append(f"df.columns = {list(df.columns)!r}")
     seen: set[str] = set()
     repeated = sorted({h for h in header if h and (h in seen or seen.add(h))})  # type: ignore[func-returns-value]
     if repeated:
@@ -268,8 +290,10 @@ def read_text_table(raw: bytes, delimiter: str | None = None, header_row: int | 
     return df, notes
 
 
-def read_json_table(raw: bytes) -> pd.DataFrame:
+def read_json_table(raw: bytes, code: list[str] | None = None) -> pd.DataFrame:
     """Records, JSON lines, a dictionary of columns, or one object that wraps a list of records."""
+    code = [] if code is None else code
+    code += ["with open('YOUR_FILE', encoding='utf-8-sig') as f:", "    data = json.load(f)"]
     text = _decode(raw)[0]
     content = raw.decode(text)
     try:
@@ -277,20 +301,31 @@ def read_json_table(raw: bytes) -> pd.DataFrame:
     except json.JSONDecodeError:
         try:
             data = [json.loads(ln) for ln in content.splitlines() if ln.strip()]
+            code[-1] = "    data = [json.loads(line) for line in f if line.strip()]"
         except json.JSONDecodeError as exc:
             raise LoadError(f"This is not valid JSON: {exc}") from exc
     if isinstance(data, dict):
         lists = [v for v in data.values() if isinstance(v, list)]
         records = [v for v in lists if v and isinstance(v[0], dict)]
         if data and len({len(v) for v in lists}) == 1 and len(lists) == len(data) and not records:
+            code.append("df = pd.DataFrame(data)")
             return pd.DataFrame(data)
         if data and all(isinstance(v, dict) for v in data.values()):
+            code.append("df = pd.DataFrame(data).reset_index(names='key')")
             return pd.DataFrame(data).reset_index(names="key")
-        data = max(records, key=len) if records else [data]
+        if records:
+            longest = max(records, key=len)
+            code.append(f"data = data[{next(k for k, v in data.items() if v is longest)!r}]")
+            data = longest
+        else:
+            code.append("data = [data]")
+            data = [data]
     if not isinstance(data, list) or not data:
         raise LoadError("The JSON file holds no table.")
     if all(isinstance(r, dict) for r in data):
+        code.append("df = pd.json_normalize(data)")
         return pd.json_normalize(data)
+    code.append("df = pd.DataFrame(data)")
     return pd.DataFrame(data)
 
 
@@ -334,7 +369,7 @@ def _excel_header(raw_sheet: pd.DataFrame) -> int | list[int]:
     return start
 
 
-def _read_excel(raw: bytes, header_row: int | str | None) -> list[tuple[str, pd.DataFrame, list[str]]]:
+def _read_excel(raw: bytes, header_row: int | str | None) -> list[tuple[str, pd.DataFrame, list[str], str]]:
     out = []
     with pd.ExcelFile(io.BytesIO(raw), engine="openpyxl") as book:
         for sheet in book.sheet_names:
@@ -349,6 +384,8 @@ def _read_excel(raw: bytes, header_row: int | str | None) -> list[tuple[str, pd.
                 if first:
                     notes.append(f"Skipped {first} line(s) above the table. Set header_row if that is wrong.")
             df = book.parse(sheet, header=header)
+            line = f"df = pd.read_excel('YOUR_FILE', sheet_name={sheet!r}, header={header!r})"
+            loaded = list(df.columns)
             if header is None:
                 df.columns = [f"col_{i}" for i in range(df.shape[1])]
             if isinstance(df.columns, pd.MultiIndex):
@@ -356,7 +393,9 @@ def _read_excel(raw: bytes, header_row: int | str | None) -> list[tuple[str, pd.
                               for i, c in enumerate(df.columns)]
                 notes.append("Two rows of column names were joined with underscores.")
             if not (df.empty and not len(df.columns)):
-                out.append((str(sheet), df, notes))
+                if loaded != list(df.columns):
+                    line += f"\ndf.columns = {list(df.columns)!r}"
+                out.append((str(sheet), df, notes, line))
     return out
 
 
@@ -379,32 +418,47 @@ def load_file(
     if suffix == ".xls":
         raise LoadError("Old .xls files are not supported. Save it as .xlsx first.")
     raw = _read_bytes(source)
-    if suffix in PACKED_SUFFIXES:
+    packed = suffix in PACKED_SUFFIXES
+    if packed:
         raw, name = _unpack(raw, name)
         suffix = Path(name).suffix.lower()
     stem = Path(name).stem
 
     notes: list[str] = []
+    code: list[str] = []
     try:
         if suffix in EXCEL_SUFFIXES:
             sheets = _read_excel(raw, header_row)
-            tables = [LoadedTable(stem if len(sheets) == 1 else f"{stem} · {sheet}", _tidy(df, n), n) for sheet, df, n in sheets]
+            tables = []
+            for sheet, df, n, line in sheets:
+                code = [line]
+                table = _tidy(df, n, code)
+                tables.append(LoadedTable(stem if len(sheets) == 1 else f"{stem} · {sheet}", table, n, "\n".join(code)))
             if not tables:
                 raise LoadError("Every sheet in the workbook is empty.")
             return tables
         if suffix in PARQUET_SUFFIXES:
             df = pd.read_parquet(io.BytesIO(raw))
+            code = ["df = pd.read_parquet('YOUR_FILE')"]
         elif suffix in FEATHER_SUFFIXES:
             df = pd.read_feather(io.BytesIO(raw))
+            code = ["df = pd.read_feather('YOUR_FILE')"]
         elif suffix in JSON_SUFFIXES:
-            df = read_json_table(raw)
+            df = read_json_table(raw, code)
         else:  # known text formats, and anything unknown that turns out to be readable text
-            df, notes = read_text_table(raw, delimiter, header_row)
+            df, notes = read_text_table(raw, delimiter, header_row, code)
     except LoadError:
         raise
+    except ImportError as exc:
+        library = "openpyxl" if suffix in EXCEL_SUFFIXES else "pyarrow"
+        raise LoadError(f"Reading {suffix} needs the {library} library. Run: pip install {library}. Without internet, save the file as CSV "
+                        "on a computer that can open it.") from exc
     except Exception as exc:  # third-party readers raise many different types
         raise LoadError(f"Could not read {name}: {exc}") from exc
-    return [LoadedTable(stem, _tidy(df, notes), notes)]
+    df = _tidy(df, notes, code)
+    if packed and not code[0].startswith("df = pd.read_csv"):
+        code.insert(0, "# Unpack the file first: this reads the file inside it")
+    return [LoadedTable(stem, df, notes, "\n".join(code))]
 
 
 def to_csv_bytes(df: pd.DataFrame) -> bytes:
@@ -418,7 +472,10 @@ def to_parquet_bytes(df: pd.DataFrame) -> bytes:
         if out[col].dtype == object and pd.api.types.infer_dtype(out[col], skipna=True) not in ("string", "empty"):
             out[col] = out[col].astype("string")
     buffer = io.BytesIO()
-    out.to_parquet(buffer, index=False)
+    try:
+        out.to_parquet(buffer, index=False)
+    except ImportError as exc:
+        raise LoadError("Writing Parquet needs the pyarrow library. Run: pip install pyarrow, or save as .csv.") from exc
     return buffer.getvalue()
 
 
@@ -432,5 +489,8 @@ def to_excel_bytes(df: pd.DataFrame) -> bytes:
     for col in out.select_dtypes(include=["datetimetz"]).columns:
         out[col] = out[col].dt.tz_localize(None)
     buffer = io.BytesIO()
-    out.to_excel(buffer, index=False, engine="openpyxl")
+    try:
+        out.to_excel(buffer, index=False, engine="openpyxl")
+    except ImportError as exc:
+        raise LoadError("Writing Excel needs the openpyxl library. Run: pip install openpyxl, or save as .csv.") from exc
     return buffer.getvalue()

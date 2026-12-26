@@ -53,7 +53,7 @@ def load_all(files: list) -> None:
 def load_samples() -> None:
     for i, file in enumerate(("prices_dirty.csv", "reference.xlsx")):
         for t in load_file(SAMPLES / file):
-            S.add_dataset(t.name, t.df, t.notes, activate=i == 0)
+            S.add_dataset(t.name, t.df, t.notes, activate=i == 0).plain_load = t.plain
 
 
 def sidebar() -> None:

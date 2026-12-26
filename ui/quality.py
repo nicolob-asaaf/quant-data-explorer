@@ -7,7 +7,7 @@ import streamlit as st
 
 from qde.cleaning import Dataset
 from qde.loading import to_csv_bytes
-from qde.quality import ERROR, INFO, REVIEW, Issue, issues_table, summarize
+from qde.quality import ERROR, INFO, REVIEW, WHY, Issue, issues_table, summarize
 
 from . import state as S
 
@@ -56,6 +56,9 @@ def _detail(ds: Dataset, issue: Issue) -> None:
         st.markdown(S.md(f"#### {issue.check}{': ' + names if names else ''}"))
         st.markdown(f"{ICONS[issue.severity]} **{issue.severity}.** {S.md(issue.message)}")
         st.markdown(S.md(f"**What to do.** {issue.treatment}"))
+        st.markdown(S.md(f"**Why it matters.** {WHY.get(issue.check, '')}"))
+        if "code" in issue.meta:
+            st.code(issue.meta["code"], language="python")
         if issue.examples:
             st.markdown(S.md(f"**Examples.** {issue.examples}"))
         if issue.details is not None:
