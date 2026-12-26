@@ -1,0 +1,19 @@
+[server]
+address = "localhost"
+maxUploadSize = 2000
+maxMessageSize = 500
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#257de0"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f6f7f9"
+textColor = "#191919"
+borderColor = "#e3e5e8"
+baseRadius = "6px"
