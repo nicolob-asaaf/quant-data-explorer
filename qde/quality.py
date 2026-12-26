@@ -45,6 +45,7 @@ WHY = {
     "Publication delay": "A backtest would use values that nobody had yet.",
     "Invalid data type": "Text cannot be summed or compared, and dates as text sort alphabetically.",
     "Inconsistent date formats": "Text sorts and joins wrongly, and some dates may be read as another day.",
+    "Mixed time zones": "The same clock time means different moments, so the order of rows can be wrong.",
     "Ambiguous dates": "A wrong guess moves values to another month without any error message.",
     "Impossible values": "At least one of the values is wrong, and what is computed from it is too.",
     "Outliers": "A few values can decide a mean, a correlation or a regression.",
@@ -442,6 +443,16 @@ def check_dates(ctx: Context) -> list[Issue]:
         elif not (p.conflict or p.ambiguous):
             issues.append(Issue("Invalid data type", INFO, [col], p.n_ok, f"`{col}` holds dates stored as text, as in every CSV file.",
                                 "Convert to a datetime: d.clean() does it.", _ex(s.dropna().head(3)), meta={"to": "datetime"}))
+        offsets = s.dropna().astype(str).str.extract(r":\d{2}(?:\.\d+)?\s*(Z|UTC|[+-]\d{2}:?\d{2})$")[0].dropna()
+        if offsets.nunique() > 1:
+            changes = int((offsets != offsets.shift()).sum()) - 1
+            season = changes <= max(2, len(offsets) // 1_000)
+            shown = {o: s[offsets.index[offsets == o][0]] for o in offsets.unique()[:3]} if s.index.is_unique else dict.fromkeys(offsets.unique()[:3], "")
+            issues.append(Issue(
+                "Mixed time zones", INFO if season else REVIEW, [col], len(offsets),
+                f"`{col}` mixes {offsets.nunique()} UTC offsets" + (", as local time does when the clocks change." if season else " from row to row."),
+                "Convert to one zone before comparing or sorting: d.clean() and d.convert() use UTC.",
+                "; ".join(f"{o}: {v}" for o, v in shown.items())))
         if p.n_failed:
             bad = p.values.isna() & s.notna() & ~s.isin([t for t in s.dropna().unique() if isinstance(t, str) and
                                                         t.strip().lower() in NULL_TOKENS | SOFT_NULL_TOKENS])
@@ -506,7 +517,7 @@ def check_impossible(ctx: Context) -> list[Issue]:
         if tokens & _NON_NEGATIVE:
             if negative.mean() < 0.2:
                 add([col], negative, f"`{col}` should not be negative.", rule="negative")
-        elif tokens & _PRICE and (body < 0).mean() < 0.2:
+        elif tokens & _PRICE and ((body < 0).mean() < 0.2 or len(df) < 5):
             add([col], negative, f"`{col}` is negative. Real for spreads, power and rare futures prints "
                                  "(oil in April 2020), wrong for shares.", REVIEW, rule="negative")
         if tokens & _PRICE and 0 < (body == 0).mean() < 0.2:

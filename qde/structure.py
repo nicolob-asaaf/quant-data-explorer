@@ -60,7 +60,14 @@ def hidden_copies(df: pd.DataFrame, times: list[str]) -> HiddenCopies | None:
         return None
     rng = np.random.default_rng(0)
     probe = df[rest].sample(50_000, random_state=0) if len(df) > 50_000 else df[rest]
-    shuffled = pd.DataFrame({c: probe[c].to_numpy()[rng.permutation(len(probe))] for c in rest})
+    free: list[str] = []  # columns that are not determined by the ones before them
+    distinct = 1
+    for col in rest:
+        combinations = int((~duplicate_mask(probe[[*free, col]])).sum())
+        if combinations > distinct:
+            free.append(col)
+            distinct = combinations
+    shuffled = pd.DataFrame({c: probe[c].to_numpy()[rng.permutation(len(probe))] for c in free or rest})
     expected = int(duplicate_mask(shuffled).sum() * len(df) / len(probe))
     involved = positions[every]
     order = pd.util.hash_pandas_object(df[rest].iloc[involved], index=False).to_numpy()
@@ -177,7 +184,8 @@ def unit_errors(df: pd.DataFrame, column: str, time: str, entity: str | None) ->
     candidates = np.unique(np.concatenate([np.flatnonzero(big), np.flatnonzero(big) - 1]))
     if len(candidates) > max(20, 0.05 * n):
         return empty
-    rows = []
+    rows: list[dict] = []
+    hits: list[int] = []
     for i in candidates:
         if q95.get(g[i], np.inf) > np.log(10) / 3:
             continue  # this series jumps by itself
@@ -199,9 +207,17 @@ def unit_errors(df: pd.DataFrame, column: str, time: str, entity: str | None) ->
         power = float(np.exp(factor))
         power = float(round(power)) if power > 1 else 1 / round(1 / power)
         value = raw[pos[i]]
+        hits.append(int(i))
         rows.append({"position": int(pos[i]), "row": df.index[pos[i]], **({entity: df[entity].iloc[pos[i]]} if entity else {}),
                      time: df[time].iloc[pos[i]], "before": np.exp(near[0]), "value": value, "after": np.exp(near[1]),
                      "ratio": float(np.exp(off)), "likely factor": power, "corrected": value / power})
+    # A series with other jumps of this size, such as order sizes, does this by itself.
+    marked = np.zeros(n + 1, dtype=bool)
+    marked[hits] = True
+    unexplained = big & ~marked[:-1] & ~np.r_[False, marked[:-2]]
+    jumps = np.bincount(g[unexplained], minlength=g.max() + 1)
+    found = np.bincount(g[marked[:-1]], minlength=g.max() + 1)
+    rows = [r for r, i in zip(rows, hits) if jumps[g[i]] <= max(1, found[g[i]] // 2)]
     return pd.DataFrame(rows).sort_values("position").reset_index(drop=True) if rows else empty
 
 

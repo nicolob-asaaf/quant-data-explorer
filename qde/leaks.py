@@ -111,7 +111,7 @@ def check_leaks(df: pd.DataFrame, target: str, time: str | None = None, entity: 
         rows.append((col, finding, count, example, WHY[kind], DO[kind]))
 
     for col in part.columns:
-        if col in (target, time, entity) or safe_nunique(part[col]) < 2 or pd.api.types.is_datetime64_any_dtype(part[col]):
+        if col in (target, time, entity) or part[col].isna().all() or pd.api.types.is_datetime64_any_dtype(part[col]):
             continue
         s = part[col]
         first = s.first_valid_index()
@@ -120,6 +120,8 @@ def check_leaks(df: pd.DataFrame, target: str, time: str | None = None, entity: 
         gaps = s.isna().to_numpy().astype("float64")
         if 0.01 < gaps.mean() < 0.99 and abs(_corr(gaps[pick], y[pick])) >= 0.8:
             add(col, "gaps", f"whether it is filled in follows the target (correlation {abs(_corr(gaps[pick], y[pick])):.2f})", int(gaps.sum()), example)
+            continue
+        if safe_nunique(s) < 2:
             continue
         numbers = _numbers(s)
         if numbers is None:

@@ -15,6 +15,7 @@ CELLS = [
     MD("## 1. What is this?"),
     CODE("d = qde.load('../sample_data/prices_dirty.csv')\nd.overview()"),
     CODE("d.describe().round(2)"),
+    CODE("d.report()\nNone"),
     MD("## 2. What is wrong?\n\nThe verdict separates likely errors from values that are only unusual."),
     CODE("d.issues()[['verdict', 'problem', 'columns', 'observations', 'examples']]"),
     CODE("d.rows(5)  # the rows behind finding 5"),
@@ -27,7 +28,7 @@ CELLS = [
     CODE("d.replace('volume', {-999: None}).drop('close_copy').remove('volume < 0')"),
     CODE("d.outliers('close', 'flag', by='ticker')\nd[d['close_outlier']]"),
     MD("Three closes are about 100 times the open, which points to a decimal slip. The others are plausible and stay."),
-    CODE("d.remove('close > 10 * open').drop('close_outlier')\nd.log"),
+    CODE("d.drop('close_outlier').fix_units('close')\nd.log"),
     MD("## 5. Time structure"),
     CODE("d.time()\nd.gaps(explained=True)"),
     CODE("d.coverage()"),
@@ -41,7 +42,7 @@ CELLS = [
     MD("GOLF is listed under two sectors, so the join would multiply its rows. Keep one record first."),
     CODE("ref.drop_duplicates('symbol')\nmerged = d.merge(ref, left_on='ticker', right_on='symbol')\nmerged"),
     MD("## 8. Keep the result"),
-    CODE("df = d.df  # a normal DataFrame\nprint(d.script())"),
+    CODE("df = d.df  # a normal DataFrame\nprint(d.script(plain=True))"),
 ]
 
 

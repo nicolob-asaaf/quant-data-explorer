@@ -13,30 +13,46 @@ Click **Load sample data** to try it on a price panel with planted errors.
 
 ## Use it as an import
 
-In a Jupyter cell, with internet access:
+In a Jupyter cell, with internet access. This tag never changes:
 
-    %pip install git+https://github.com/nicolob-asaaf/quant-data-explorer.git
+    %pip install "quant-data-explorer[full] @ git+https://github.com/nicolob-asaaf/quant-data-explorer.git@v2.0.0"
 
-or from this folder, without git:
-
-    pip install .
+| Install | Brings | You get |
+|---|---|---|
+| `quant-data-explorer[full] @ …` | also plotly, missingno, seaborn, scipy, openpyxl, pyarrow | interactive charts, missingno, Excel and Parquet |
+| `git+https://…git@v2.0.0` alone | pandas, numpy, matplotlib | everything else; charts are drawn with matplotlib |
+| the `qde` folder next to your notebook | nothing | the same, without installing: no internet needed |
 
 ```python
 import qde
 
 d = qde.load("prices.csv")        # or qde.explore(df) for a DataFrame you already have
-d.overview()                      # what is this?
-d.issues()                        # what is wrong? d.rows(3) shows the rows behind finding 3
-d.clean()                         # apply the safe fixes
-d.replace("volume", {-999: None}) # make your own decisions
-d.plot("date", "close", color="ticker")
+d.report()                        # one page: what a row is, what is wrong, what is open, what was not checked
+d.issues()                        # every finding, why it matters and what to do; d.rows(3) shows the rows of finding 3
+d.clean()                         # only fixes with one sensible reading
+d.fix_units("close")              # your decision: correct the unit errors it listed
+d.leaks("target", time="date")    # features to check before modelling
 d.missing()                       # missingno
-clean = d.df                      # a normal DataFrame, to carry on with pandas
+d.script("steps.py", plain=True)  # the same steps in plain pandas
+clean = d.df                      # a normal DataFrame
 ```
 
-`qde.help()` lists every command. Methods that change data print what they did, can be chained and can be undone with `d.undo()`.
-`d.log` shows the changes and `d.script("steps.py")` writes them as code. Your file or DataFrame is never modified.
-If you cannot install packages, put the `qde` folder next to your notebook; the import works the same way.
+`qde.help()` lists every command; [CHEATSHEET.md](CHEATSHEET.md) has the ten most useful ones. Methods that change data print what they did, can be chained
+and can be undone with `d.undo()`. Your file or DataFrame is never modified. The package makes no network calls and collects nothing.
+
+## What it looks for
+
+Beyond missing values, duplicates, types, dates, impossible values, outliers and categories:
+
+| Finding | Example | What it does not do |
+|---|---|---|
+| Copies hidden by an identifier | the same 15 rows loaded twice with a new `row_id` | never removes them |
+| Rows that belong together | one day seen by two countries: use GroupKFold | |
+| Unit errors | a price 100 times its neighbours for one row | corrects only when you call `d.fix_units()` |
+| Publication delay | `published_at` two days after `date`, with the `merge_asof` code | |
+| `d.leaks(target, time)` | near copies of the target, its future values, gaps that follow it | says "check this", never proves anything |
+
+If one check fails, the others still run and the report names the one that failed.
 
 ## When the file is odd
 
@@ -72,9 +88,9 @@ Every operation shows a preview and its pandas code before anything changes. **U
 
 | Verdict | Meaning | Examples |
 |---|---|---|
-| Likely error | Almost certainly wrong | negative volume, high below low, numbers stored as text, -999 |
-| Needs review | Wrong or real, you decide | extreme prices, zero prices, crossed quotes, unexplained gaps |
-| Good to know | Valid, but affects the analysis | heavy tails, constant columns, unsorted rows |
+| Likely error | Almost certainly wrong | negative volume, high below low, a price ×100 for one row, -999 |
+| Needs review | Wrong or real, you decide | extreme prices, crossed quotes, unexplained gaps, hidden copies |
+| Good to know | Valid, but affects the analysis | heavy tails, dates stored as text, constant columns, unsorted rows |
 
 - Outliers lie more than 3 interquartile ranges beyond the quartiles, measured **within each identifier** when there is one.
 - Gaps on weekends, overnight and on common US or European holidays are explained, not reported. The holidays are a built-in
@@ -88,7 +104,7 @@ Every operation shows a preview and its pandas code before anything changes. **U
 Use **Path and options → File path** instead of uploading. Statistics, histograms and boxes use every row; scatter plots show a sample that
 keeps the extremes, and long lines are thinned without losing spikes. Charts say when they do this. Results are cached until the data changes.
 
-Measured on 1 million rows × 15 columns with 2 CPU cores: overview 3 s, quality checks 7 to 11 s, suggested charts 3 s, the first time each is opened.
+Measured on 1 million rows × 15 columns with 2 CPU cores: overview 3 s, quality checks 7 to 13 s, suggested charts 3 s, the first time each is opened.
 
 ## Expressions
 
@@ -105,20 +121,36 @@ Measured on 1 million rows × 15 columns with 2 CPU cores: overview 3 s, quality
 | `qde/loading.py`, `parsing.py` | reading files; text to numbers, dates and booleans |
 | `qde/profiling.py`, `quality.py`, `temporal.py` | structure, checks, time axis |
 | `qde/operations.py`, `cleaning.py`, `combine.py` | manipulation, cleaning with log and undo, several datasets |
-| `qde/plots.py`, `static.py` | Plotly charts; missingno and seaborn charts |
+| `qde/structure.py`, `leaks.py`, `report.py` | hidden copies, groups, unit errors, publication dates; leak check; one-page report |
+| `qde/plain.py` | the plain pandas script |
+| `qde/plots.py`, `static.py`, `basic.py` | Plotly charts; missingno and seaborn charts; matplotlib versions |
 | `notebooks/example.ipynb` | the same workflow from Python |
-| `scripts/` | rebuild the sample data and the notebook |
+| `scripts/` | stress test; rebuild the sample data and the notebook |
 
 `qde` does not depend on Streamlit, so you can use it in a notebook.
 
 Tests: `python -m pytest`
+
+## What it does not detect
+
+- Copies that differ slightly, such as an amount changed by 0.01.
+- A price that stays the same for weeks because the feed stopped.
+- Dates stored as plain day counts under a name like `x7`. Date-like names, YYYYMMDD and epoch values under date-like names are recognised.
+- Unit errors without a date column, in series that jump by themselves (order sizes, volumes), or that last more than two or three rows.
+- Whether a big move was real, and splits or dividends that were not adjusted.
+- Missing names, such as delisted companies, and values that were revised later.
+- Leaks that need two columns together, or that come from how the data was built.
+- What an anonymous column means. Roles are guessed from names and values, so check the notes.
+
+[RESULTS.md](RESULTS.md) lists what was found and missed on tables with planted errors. The tables were made for this package, so real data will be harder.
+Repeat it with `python scripts/stress_test.py`.
 
 ## Limits
 
 - Everything is held in memory. Plan for roughly 3 to 5 times the size of the dataset.
 - Text checks look at a sample of 5,000 values to decide what a column holds; conversion then reads every value and reports failures.
 - Time zones are converted to UTC for analysis.
-- Dates stored as text are the slowest part: a file with 460,000 text timestamps takes about 10 seconds to check. Converting them first helps.
+- Dates stored as text are the slowest part: a file with 460,000 text timestamps takes several seconds to check. Converting them first helps.
 - Tables above 400 columns get detailed checks on a sample of the columns; missing values are counted in all of them.
 - Undo keeps the last 25 steps.
-- The exported script covers steps applied to one dataset. Merges and pivots start a new dataset; their code is shown in the preview.
+- The exported scripts cover steps applied to one dataset. Merges and pivots start a new dataset; their code is shown in the preview.

@@ -7,8 +7,9 @@ dates such as 03/04/2024 are flagged rather than converted.
 
 from __future__ import annotations
 
+import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
@@ -228,7 +229,29 @@ def _to_dt(values: pd.Series, **kwargs: object) -> pd.Series:
     return out.dt.tz_localize(None).astype("datetime64[ns]")
 
 
+_RECENT: dict[tuple, DateParse] = {}  # the last few long columns, because each check needs the same dates
+
+
 def parse_datetime(s: pd.Series, dayfirst: bool | None = None) -> DateParse:
+    """Parse text dates; see :func:`_parse_datetime`. Long columns are remembered by their content."""
+    if len(s) < 50_000:
+        return _parse_datetime(s, dayfirst)
+    try:
+        codes = pd.util.hash_pandas_object(s, index=False).to_numpy()
+    except TypeError:
+        return _parse_datetime(s, dayfirst)
+    key = (len(s), str(s.dtype), dayfirst, hashlib.sha256(codes.tobytes()).digest())
+    if key not in _RECENT:
+        result = _parse_datetime(s, dayfirst)
+        while len(_RECENT) >= 4:
+            _RECENT.pop(next(iter(_RECENT)))
+        _RECENT[key] = result
+    values = _RECENT[key].values.copy()
+    values.index, values.name = s.index, s.name
+    return replace(_RECENT[key], values=values)
+
+
+def _parse_datetime(s: pd.Series, dayfirst: bool | None = None) -> DateParse:
     """Parse text dates, one format family at a time.
 
     ``dayfirst=None`` infers the order from values such as 25/03/2024.  Time-zone

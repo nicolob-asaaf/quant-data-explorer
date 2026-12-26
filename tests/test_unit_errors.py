@@ -76,3 +76,23 @@ def test_unordered_rows_are_compared_in_time():
     df.loc[5, "close"] *= 100
     issue, = units(df)
     assert issue.rows.tolist() == [5]
+
+
+def test_order_sizes_that_rest_and_then_jump_are_not_errors():
+    """Real order books: a size stays the same for many rows, then changes by any factor."""
+    rng = np.random.default_rng(11)
+    n = 40_000
+    changes = rng.random(n) < 0.02
+    size = pd.Series(np.where(changes, 10 ** rng.uniform(-3, 1, n), np.nan)).ffill().fillna(0.1).round(5)
+    spikes = rng.choice(n, 150, replace=False)
+    size.iloc[spikes] = (10 ** rng.uniform(-3, 1, 150)).round(5)
+    df = pd.DataFrame({"time": pd.date_range("2024-01-01", periods=n, freq="50ms"), "bid_sz": size})
+    assert units(df) == []
+
+
+def test_a_split_does_not_hide_a_slip():
+    df = panel()
+    df.loc[200:399, "close"] /= 10  # a real 10:1 split in the first ticker
+    df.loc[100, "close"] *= 100
+    issue, = units(df)
+    assert issue.rows.tolist() == [100]

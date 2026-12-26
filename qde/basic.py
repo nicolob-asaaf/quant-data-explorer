@@ -196,7 +196,7 @@ def rows_over_time(counts: pd.DataFrame, column: str) -> Figure:
     return fig
 
 
-def missing(df: pd.DataFrame, view: str, max_rows: int = 2_000, max_columns: int = 40) -> Figure:
+def missing(df: pd.DataFrame, view: str, max_rows: int = 300, max_columns: int = 40) -> Figure:
     """Matrix, bar or heatmap of the missing values."""
     share = df.isna().mean()
     if df.shape[1] > max_columns:
@@ -209,9 +209,12 @@ def missing(df: pd.DataFrame, view: str, max_rows: int = 2_000, max_columns: int
         fig, ax = _axes("Filled cells per column", "", "rows", (10, 4))
         ax.bar(names, df.notna().sum().to_numpy(), color=BLUE)
     else:
-        fig, ax = _axes("Missing values (white) by position in the file", "", "row", (10, 4.5))
-        rows = np.linspace(0, len(df) - 1, min(len(df), max_rows)).astype(int)
-        ax.imshow(df.iloc[rows].notna().to_numpy(), aspect="auto", interpolation="nearest", cmap=colors.ListedColormap(["#ffffff", BLUE]), vmin=0, vmax=1,
+        blocks = min(len(df), max_rows)
+        edges = np.linspace(0, len(df), blocks + 1).astype(int)
+        filled = np.minimum.reduceat(df.notna().to_numpy().astype(int), edges[:-1], axis=0)  # one gap makes the whole block white
+        note = f"; each line stands for about {len(df) // blocks:,} rows, white if any is missing" if blocks < len(df) else ""
+        fig, ax = _axes(f"Missing values (white) by position in the file{note}", "", "row", (10, 4.5))
+        ax.imshow(filled, aspect="auto", interpolation="nearest", cmap=colors.ListedColormap(["#ffffff", BLUE]), vmin=0, vmax=1,
                   extent=(-0.5, len(names) - 0.5, len(df), 0))
         for i in range(1, len(names)):
             ax.axvline(i - 0.5, color="white", linewidth=2)

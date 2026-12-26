@@ -15,5 +15,5 @@ from .api import Explorer, check_merge, compare, concat, explore, help, load, sc
 from .loading import LoadError
 from .operations import OperationError
 
-__version__ = "1.2.0"
+__version__ = "2.0.0"
 __all__ = ["Explorer", "LoadError", "OperationError", "check_merge", "compare", "concat", "explore", "help", "load", "schemas"]
