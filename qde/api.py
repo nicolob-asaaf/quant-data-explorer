@@ -38,6 +38,7 @@ CLEAN       d.safe_steps()   d.clean()          list, then apply, the fixes that
             d.fill("close", "forward fill", by="ticker", order="date")
             d.convert("date", "datetime", dayfirst=True)
             d.outliers("close", "flag", by="ticker")
+            d.fix_units("close")                correct the unit errors that d.issues() lists
             d.drop_missing("close")   d.drop_duplicates(["ticker", "date"])
 SHAPE       d.filter("close > 100")   d.remove("volume < 0")   d.sort(["ticker", "date"])
             d.select([...])   d.drop([...])   d.rename({"px": "price"})
@@ -213,6 +214,10 @@ class Explorer:
             raise OperationError(f"There is no finding {issue}. d.issues() lists {len(found)}, numbered from 0.")
         item = found[issue]
         self._say(f"{item.severity}: {item.message}")
+        if "code" in item.meta:
+            self._say(item.meta["code"])
+        if item.check == "Unit errors" and not context:
+            return item.details.copy()  # with the values before and after
         if not len(item.rows):
             return item.details.copy() if item.details is not None else pd.DataFrame()
         positions = sorted({p + k for p in item.rows.tolist() for k in range(-context, context + 1) if 0 <= p + k < len(self)})
@@ -373,6 +378,13 @@ class Explorer:
     def outliers(self, column: str, action: str = "flag", by: str | None = None, k: float = 3.0) -> Explorer:
         """'flag', 'set missing' or 'cap' values more than ``k`` interquartile ranges out."""
         return self._apply(ops.handle_outliers(self._ds.current, column, action, by, k))
+
+    def fix_units(self, column: str, rows: list[int] | None = None) -> Explorer:
+        """Divide the values reported as unit errors by their likely factor. ``rows`` limits it to some row numbers."""
+        ops._need(self._ds.current, column)
+        found = next((i for i in self._issues() if i.check == "Unit errors" and i.columns == [column]), None)
+        factors = {k: f for k, f in (found.meta["factors"] if found else {}).items() if rows is None or k in set(rows)}
+        return self._apply(ops.scale_values(self._ds.current, column, factors))
 
     # ---------------------------------------------------------------- shape
     def filter(self, expression: str) -> Explorer:

@@ -377,6 +377,15 @@ def suggest(df: pd.DataFrame, issues: list[Issue], entity: str | None = None, ti
         elif issue.check == "Duplicate rows" and not issue.meta.get("justified"):
             out.append(Suggestion(f"{issue.count:,} exact duplicate rows", issue.message,
                                   [LEAVE, Option("Keep the first copy", lambda d: ops.drop_duplicates(d))], rows=issue.rows))
+        elif issue.check == "Copies hidden by an identifier" and issue.severity != "Good to know":
+            rest = [c for c in df.columns if c not in issue.meta["ignored"]]
+            out.append(Suggestion(f"{issue.count:,} copies with a new {', '.join(issue.meta['ignored'])}", issue.message,
+                                  [LEAVE, Option("Keep the first of each", lambda d, r=rest: ops.drop_duplicates(d, r, "first"))],
+                                  rows=issue.rows, columns=issue.meta["ignored"]))
+        elif issue.check == "Unit errors":
+            out.append(Suggestion(f"{col}: {issue.count:,} likely unit error(s)", f"{issue.message} {issue.examples}", [
+                LEAVE, Option("Divide by the likely factor", lambda d, c=col, f=issue.meta["factors"]: ops.scale_values(d, c, f)),
+                Option("Set to missing", to_missing(col, issue.rows))], rows=issue.rows, columns=cols))
         elif issue.check == "Duplicate identifiers":
             key = issue.meta["key"]
             out.append(Suggestion(f"{' + '.join(key)}: {issue.count:,} repeated key(s)", issue.message, [

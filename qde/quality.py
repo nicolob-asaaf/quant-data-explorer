@@ -18,7 +18,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from . import temporal
+from . import structure, temporal
 from .parsing import (
     ENTITY_TOKENS, ID_TOKENS, NULL_TOKENS, SOFT_NULL_TOKENS, as_datetime, infer_text_type, is_id_name, is_identifier,
     holds_lists, is_row_number, is_saved_index, is_text, name_tokens,
@@ -70,6 +70,7 @@ class Context:
     inferred: dict[str, str | None]
     dup: np.ndarray
     copies: set[str] = field(default_factory=set)  # columns identical to an earlier one
+    units: dict[str, np.ndarray] = field(default_factory=dict)  # rows with a likely unit error, by column
 
 
 # --------------------------------------------------------------------------- missing
@@ -199,6 +200,89 @@ def check_duplicate_rows(ctx: Context) -> list[Issue]:
                   f"{int(ctx.dup.sum()):,} rows repeat an earlier row in every column. {why}",
                   "Keep the first copy." if ok else "Ask whether repeats can be real before removing them.",
                   rows=_pos(every), meta={"justified": ok})]
+
+
+def check_hidden_copies(ctx: Context) -> list[Issue]:
+    found = structure.hidden_copies(ctx.df, ctx.times)
+    if found is None:
+        return []
+    names = ", ".join(f"`{c}`" for c in found.ignored)
+    by_chance = found.count <= 2 * found.expected
+    shown = ctx.df.iloc[found.rows[:2]][found.ignored[0]].tolist()
+    return [Issue(
+        "Copies hidden by an identifier", INFO if by_chance else REVIEW, found.ignored, found.count,
+        f"{int(ctx.dup.sum()):,} rows repeat an earlier row in every column, but {found.count:,} rows do once {names} is ignored."
+        + (f" The other columns have so few combinations that about {found.expected:,} repeats are expected by chance." if by_chance else ""),
+        "Nothing to do unless you know they are copies." if by_chance else
+        "Compare the pairs. If they are the same event loaded twice, keep one: d.drop_duplicates([the other columns]). Never automatic.",
+        f"{found.ignored[0]} {shown[0]} and {shown[1]}", found.rows[:MAX_ROWS_KEPT], meta={"ignored": found.ignored})]
+
+
+def check_row_groups(ctx: Context) -> list[Issue]:
+    g = structure.row_groups(ctx.df, ctx.times)
+    if g is None:
+        return []
+
+    def listed(cols: list[str]) -> str:
+        return ", ".join(f"`{c}`" for c in cols[:5]) + (f" and {len(cols) - 5} more" if len(cols) > 5 else "")
+
+    partner = f" The rows of a group differ by `{g.partner}`." if g.partner else ""
+    alone = f" {g.single:,} have only one row" + (f" ({', '.join(f'{k}: {v}' for k, v in list(g.alone.items())[:5])})" if g.alone else "") + "." \
+        if g.single else ""
+    repeated = ctx.df[g.key][ctx.df[g.key].duplicated(keep=False)]
+    example = ctx.df[g.key] == repeated.iloc[0]
+    details = pd.DataFrame({"column": [*g.shared, *g.changing], "within the group": ["identical"] * len(g.shared) + ["changes"] * len(g.changing)})
+    return [Issue(
+        "Rows that belong together", REVIEW, [g.key], len(repeated),
+        f"{g.groups:,} `{g.key}` values cover {int(ctx.df[g.key].notna().sum()):,} rows.{alone}{partner} Identical within it: "
+        f"{listed(g.shared)}. Changing: {listed(g.changing)}." + (" Measured on a sample of the groups." if g.sampled else ""),
+        f"Keep each `{g.key}` on one side of train/test, for example with GroupKFold.",
+        f"{g.key} {repeated.iloc[0]} has {int(example.sum())} rows", _pos(example), details,
+        {"key": [g.key], "shared": g.shared, "changing": g.changing, "partner": g.partner})]
+
+
+def check_unit_errors(ctx: Context) -> list[Issue]:
+    """Decimal and unit slips. Needs a time column: without order there are no neighbours."""
+    issues: list[Issue] = []
+    if not ctx.times:
+        return issues
+    time = ctx.times[0]
+    entity = next((e for e in ctx.entities if value_counts(ctx.df[e]).median() >= 5), None)
+    for col, kind in ctx.kinds.items():
+        s = ctx.df[col]
+        if kind != NUMERIC or col in ctx.copies or col in ctx.times or is_identifier(s, col) or is_row_number(s) or safe_nunique(s) < 10:
+            continue
+        for _, mask in sentinel_values(s):
+            s = s.mask(mask)
+        found = structure.unit_errors(ctx.df.assign(**{col: s}) if s is not ctx.df[col] else ctx.df, col, time, entity)
+        if found.empty:
+            continue
+        ctx.units[col] = found["position"].to_numpy()
+        factors = ", ".join(f"×{f:g}" if f >= 1 else f"÷{1 / f:g}" for f in sorted(found["likely factor"].unique()))
+        sure = bool(((found["likely factor"] >= 100) | (found["likely factor"] <= 0.01)).all())
+        first = found.iloc[0]
+        issues.append(Issue(
+            "Unit errors", ERROR if sure else REVIEW, [col], len(found),
+            f"{len(found):,} value(s) of `{col}` are off by about {factors} for a single row and then return to normal"
+            f"{f' within the same `{entity}`' if entity else ''}.",
+            f"Look at the values before and after with d.rows(). If you agree, d.fix_units({col!r}) divides them by the factor.",
+            f"{first['before']:.6g} → {first['value']:.6g} → {first['after']:.6g}", ctx.units[col][:MAX_ROWS_KEPT],
+            found.drop(columns="position"), {"factors": dict(zip(found["row"], found["likely factor"]))}))
+    return issues
+
+
+def check_publication(ctx: Context) -> list[Issue]:
+    p = structure.publication(ctx.df, ctx.times, ctx.entities)
+    if p is None:
+        return []
+    early = f" {p.before:,} rows were published before their own date." if p.before else ""
+    row = ctx.df.iloc[p.delayed[0]]
+    return [Issue(
+        "Publication delay", REVIEW, [p.event, p.published], len(p.delayed),
+        f"`{p.published}` is typically {temporal.humanize(p.median)} after `{p.event}`, at most {temporal.humanize(p.maximum)}.{early} "
+        f"Joining on `{p.event}` would use the future: the value was not known yet.",
+        f"Join on `{p.published}` with pd.merge_asof. d.rows() on this finding prints the code.",
+        f"{p.event} {row[p.event]}, {p.published} {row[p.published]}", p.delayed, meta={"code": p.code()})]
 
 
 def check_duplicate_ids(ctx: Context) -> list[Issue]:
@@ -471,6 +555,8 @@ def check_outliers(ctx: Context) -> list[Issue]:
         for value, mask in sentinel_values(s):
             s = s.mask(mask)
         v = s.astype("float64").replace([np.inf, -np.inf], np.nan)
+        if col in ctx.units:
+            v.iloc[ctx.units[col]] = np.nan  # already reported as unit errors
         lo, hi = outlier_bounds(v, groups)
         spread_ok = hi > lo  # zero spread would flag every deviation
         mask = ((v < lo) | (v > hi)) & spread_ok
@@ -745,7 +831,8 @@ def check_time_axis(ctx: Context) -> list[Issue]:
 
 
 CHECKS: list[Callable[[Context], list[Issue]]] = [
-    check_missing, check_placeholders, check_summary_rows, check_duplicate_rows, check_duplicate_ids, check_types, check_dates,
+    check_missing, check_placeholders, check_summary_rows, check_duplicate_rows, check_hidden_copies,
+    check_duplicate_ids, check_row_groups, check_unit_errors, check_publication, check_types, check_dates,
     check_impossible, check_outliers, check_categories, check_formatting, check_constant, check_duplicate_columns,
     check_time_axis,
 ]
@@ -770,7 +857,8 @@ def run_checks(df: pd.DataFrame) -> list[Issue]:
 def _run_wide(df: pd.DataFrame) -> list[Issue]:
     """Very wide tables: missing values everywhere, the other checks on evenly spaced columns."""
     keep = sorted({*range(20), *np.linspace(0, df.shape[1] - 1, WIDE - 20).astype(int).tolist()})
-    part = [i for i in run_checks(df.iloc[:, keep]) if i.check not in ("Missing values", "Empty columns", "Blank rows", "Duplicate rows")]
+    part = [i for i in run_checks(df.iloc[:, keep]) if i.check not in ("Missing values", "Empty columns", "Blank rows", "Duplicate rows",
+                                                                        "Copies hidden by an identifier", "Rows that belong together")]
     ctx = Context(df, {}, [], [], {}, np.zeros(len(df), dtype=bool))
     note = Issue("Many columns", INFO, [], df.shape[1],
                  f"{df.shape[1]:,} columns: missing values were counted in all of them, the other checks looked at {len(keep)} "
@@ -785,7 +873,7 @@ def summarize(issues: list[Issue], limit: int = 4) -> list[Issue]:
         groups.setdefault((issue.check, issue.severity), []).append(issue)
     out = []
     for (check, severity), group in groups.items():
-        if len(group) <= limit or check == "Impossible values":
+        if len(group) <= limit or check in ("Impossible values", "Unit errors"):
             out.extend(group)
             continue
         columns = list(dict.fromkeys(c for i in group for c in i.columns))

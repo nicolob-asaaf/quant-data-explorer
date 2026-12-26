@@ -10,6 +10,8 @@ import pandas as pd
 from .operations import OperationError, OpResult
 from .parsing import as_datetime, is_text, safe_nunique
 from .profiling import NUMERIC, column_kind, find_time_columns
+from .structure import publication
+from .temporal import humanize
 
 HOW = ["left", "inner", "right", "outer"]
 MAX_RESULT_ROWS = 20_000_000
@@ -204,6 +206,11 @@ def check_merge(left: pd.DataFrame, right: pd.DataFrame, left_on: list[str], rig
         hint = _format_hint(left, right, left_on, right_on)
         if hint:
             check.warnings.append(hint)
+    for frame, keys in ((left, left_on), (right, right_on)):
+        known = publication(frame)
+        if known and known.event in keys and known.published not in keys:
+            check.warnings.append(f"{known.event} is not the date these values became known: {known.published} is up to {humanize(known.maximum)} later. "
+                                  "This join uses the future. Join on it with pd.merge_asof instead; d.issues() shows the code.")
     if lnull and rnull:
         check.warnings.append("Both keys contain missing values. pandas matches missing with missing, which is rarely wanted.")
     elif lnull or rnull:

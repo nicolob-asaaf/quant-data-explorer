@@ -173,6 +173,7 @@ def find_time_columns(df: pd.DataFrame) -> list[str]:
         tokens = name_tokens(col)
         score += 2.0 if tokens & {"date", "datetime", "timestamp", "ts", "time"} else 0.0
         score -= 1.5 if tokens & {"expiry", "maturity", "birth", "created", "updated", "settlement", "end", "sign", "signup", "opened", "dob"} else 0.0
+        score -= 2.5 if tokens & {"published", "publication", "available", "release", "released", "announced", "filed", "vintage"} else 0.0
         scored.append((-score, pos, col))
     return [c for _, _, c in sorted(scored)]
 
@@ -332,6 +333,12 @@ def _describe(df: pd.DataFrame, o: Overview) -> list[str]:
                    f"at {worst['missing %']:.3g}%.")
     else:
         out.append("No cells are marked as missing, but check Data Quality for placeholder values.")
+    if len(df) <= 2_000_000 and df.shape[1] <= WIDE:
+        from .structure import hidden_copies
+
+        hidden = hidden_copies(df, o.time_columns)
+        if hidden and hidden.count > 2 * hidden.expected:
+            out.append(f"{hidden.count:,} rows repeat an earlier row once {', '.join(f'`{c}`' for c in hidden.ignored)} is ignored.")
     if o.duplicate_rows:
         out.append(f"{o.duplicate_rows:,} row{'s repeat' if o.duplicate_rows != 1 else ' repeats'} an earlier row exactly.")
     return out

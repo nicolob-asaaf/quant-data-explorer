@@ -459,6 +459,27 @@ def drop_rows(df: pd.DataFrame, labels: list[int]) -> OpResult:
     return OpResult(out, f"Removed {len(df) - len(out):,} rows by row number.", f"df = df.drop(index={known!r})")
 
 
+def scale_values(df: pd.DataFrame, column: str, factors: dict[int, float]) -> OpResult:
+    """Divide single values, given by row label, by their factor: the correction of a unit error."""
+    _need(df, column)
+    factors = {k: f for k, f in factors.items() if k in df.index}
+    if not factors:
+        raise OperationError(f"There is nothing to correct in '{column}'.")
+    if not df.index.is_unique:
+        raise OperationError("Row labels repeat; save the data as a new dataset first.")
+    groups: dict[float, list] = {}
+    for label, factor in factors.items():
+        groups.setdefault(float(factor), []).append(label.item() if isinstance(label, np.generic) else label)
+    values = df[column].astype("float64").copy()
+    code = [f"df[{column!r}] = df[{column!r}].astype('float64')"]
+    for factor, labels in groups.items():
+        by = 1 / factor if factor < 1 else factor
+        values.loc[labels] = values.loc[labels] * round(by) if factor < 1 else values.loc[labels] / round(by)
+        code.append(f"df.loc[{labels!r}, {column!r}] {'*' if factor < 1 else '/'}= {round(by)}")
+    shown = ", ".join(f"{len(v)} by {'×' if f < 1 else '÷'}{round(1 / f if f < 1 else f)}" for f, v in groups.items())
+    return OpResult(_with(df, **{column: values}), f"Corrected {len(factors):,} unit error(s) in {column}: {shown}.", "\n".join(code), [column])
+
+
 def handle_outliers(df: pd.DataFrame, column: str, action: str, by: str | None = None, k: float = 3.0) -> OpResult:
     """'flag', 'set missing' or 'cap' values beyond ``k`` interquartile ranges."""
     from .quality import outlier_bounds
