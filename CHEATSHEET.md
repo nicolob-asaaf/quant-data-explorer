@@ -1,7 +1,7 @@
 # qde on one page
 
 ```python
-%pip install "quant-data-explorer[full] @ git+https://github.com/nicolob-asaaf/quant-data-explorer.git@v2.0.0"
+%pip install "quant-data-explorer[full] @ git+https://github.com/nicolob-asaaf/quant-data-explorer.git@main"
 import qde                          # no internet? put the qde folder next to the notebook
 d = qde.load("file.csv")            # read the notes it prints: they list every guess
 ```

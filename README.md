@@ -15,12 +15,12 @@ Click **Load sample data** to try it on a price panel with planted errors.
 
 In a Jupyter cell, with internet access. This tag never changes:
 
-    %pip install "quant-data-explorer[full] @ git+https://github.com/nicolob-asaaf/quant-data-explorer.git@v2.0.0"
+    %pip install "quant-data-explorer[full] @ git+https://github.com/nicolob-asaaf/quant-data-explorer.git@main"
 
 | Install | Brings | You get |
 |---|---|---|
 | `quant-data-explorer[full] @ …` | also plotly, missingno, seaborn, scipy, openpyxl, pyarrow | interactive charts, missingno, Excel and Parquet |
-| `git+https://…git@v2.0.0` alone | pandas, numpy, matplotlib | everything else; charts are drawn with matplotlib |
+| `git+https://…git@main` alone | pandas, numpy, matplotlib | everything else; charts are drawn with matplotlib |
 | the `qde` folder next to your notebook | nothing | the same, without installing: no internet needed |
 
 ```python
