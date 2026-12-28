@@ -116,6 +116,8 @@ def build(ds: Dataset, overview: Overview, issues: list[Issue], target: str | No
     lines += ["WHAT YOU STILL HAVE TO DECIDE", *_bullets(open_points[:5], 0)]
     if len(open_points) > 5:
         lines.append(f"- and {len(open_points) - 5} more: d.issues()")
+    if any(i.code for i in issues):
+        lines.append("- Code to copy for every finding: d.fixes(), or the last pages of d.report().to_pdf().")
     lines += ["", "WHAT WAS NOT CHECKED", *_bullets(unchecked := not_checked(df, overview, issues, target))]
     data = ReportData(" ".join(ds.name.split()), df, overview, issues, [f"{e.step}. {e.action}" for e in ds.log], unchecked, target)
     return Report("\n".join(line[:110] for line in lines), data)

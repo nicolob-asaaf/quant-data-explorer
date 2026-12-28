@@ -35,6 +35,7 @@ PORTRAIT = (210 / 25.4 * 72, 297 / 25.4 * 72)  # A4 in points
 LANDSCAPE = PORTRAIT[::-1]
 MARGIN, FOOT = 40.0, 34.0
 INK, SOFT, FAINT, FILL = "0", "0.35", "0.75", "0.6"
+MONO = 0.6021  # width of every character of DejaVu Sans Mono at size 1
 LINE = 1.28  # line height as a multiple of the font size
 MAX_PLOTS, MAX_NAMES = 60, 200
 #: Used for characters that DejaVu Sans does not have, where the computer has them.
@@ -116,6 +117,7 @@ class Text:
     bold: bool
     grey: str
     limit: float  # right edge the text must respect
+    mono: bool = False
 
 
 @dataclass
@@ -141,7 +143,7 @@ class Page:
 
     @property
     def extents(self) -> list[tuple[float, float]]:
-        return [(i.x + width(i.text, i.size, i.bold), i.limit) for i in self.items]
+        return [(i.x + (MONO * i.size * len(i.text) if i.mono else width(i.text, i.size, i.bold)), i.limit) for i in self.items]
 
     @property
     def lowest(self) -> float:
@@ -305,10 +307,7 @@ def _columns_cell(issue: Issue, total: int) -> str:
 def layout_findings(data: ReportData) -> list[Page]:
     rows = []
     for n, i in enumerate(data.issues):
-        code = i.meta.get("code", "")
-        todo = [(i.treatment, False, INK)]
-        if code and _clean(code) not in _clean(i.treatment):
-            todo.append((code, False, SOFT))
+        todo = [(i.treatment, False, INK), (f"Code: see [{n}] on the last pages." if i.code else "", False, SOFT)]
         rows.append([str(n), Cell([(i.priority, i.priority != KNOW, INK)]), Cell([(i.label, True, INK)]), _columns_cell(i, data.df.shape[1]),
                      _amount(i.count, len(data.df)) if i.meta.get("rows_affected", i.count) <= len(data.df) and i.details is None else f"{i.count:,}",
                      Cell([(i.message, False, INK), (f"Examples: {i.examples}" if i.examples else "", False, SOFT)]),
@@ -565,6 +564,43 @@ def _share(x: float, y: float) -> tuple[float, float]:
     return x / PORTRAIT[0], y / PORTRAIT[1]
 
 
+# ------------------------------------------------------------------------------ code to copy
+def code_pages(data: ReportData) -> list[Page]:
+    """The code of every finding in a typewriter font. One line on paper is one line of code, so it can be copied."""
+    from .fixes import HEADER, LINE as LONGEST, heading, in_order
+
+    found = in_order(data.issues)
+    if not found:
+        return []
+    size, step, usable = 7.6, 10.2, PORTRAIT[0] - 2 * MARGIN
+    pages: list[Page] = []
+
+    def new_page() -> tuple[Page, float]:
+        page = Page(PORTRAIT, title="Code to copy")
+        pages.append(page)
+        return page, page.top - 6
+
+    page, y = new_page()
+    for line in wrap("df is your table. Lines without # run as they are: they have one sensible reading. Lines with # are choices: remove the # from "
+                     "the one you want. The order matters, so work from top to bottom. d.fixes(\"fixes.py\") writes the same code to a file.", usable, 8.5):
+        page.add(MARGIN, y, line, 8.5, grey=SOFT)
+        y -= 11.5
+    y -= 4
+    blocks = [("", HEADER), *[(heading(n, i), i.code) for n, i in found]]
+    for title, code in blocks:
+        lines = ([title] if title else []) + code.split("\n")
+        if y - min(len(lines), 30) * step < page.bottom:
+            page, y = new_page()
+        for k, line in enumerate(lines):
+            if y < page.bottom:
+                page, y = new_page()
+            fit = min(size, usable / (MONO * max(len(line), LONGEST)))  # a very long text is made smaller, never cut
+            page.items.append(Text(MARGIN, y, line, fit, k == 0 and bool(title), INK, PORTRAIT[0] - MARGIN, mono=True))
+            y -= step
+        y -= 7
+    return pages
+
+
 # ------------------------------------------------------------------------------ last page
 def last_pages(data: ReportData) -> list[Page]:
     rows = [["Changed", text] for text in data.changes or ["Nothing. This is the data as it was loaded."]]
@@ -585,7 +621,8 @@ def _draw(page: Page, number: int, total: int, name: str) -> Figure:
     if page.title:
         fig.text(MARGIN / w, 1 - (MARGIN + 10) / h, page.title, fontsize=13, fontweight="bold")
     for i in page.items:
-        fig.text(i.x / w, i.y / h, i.text, fontsize=i.size, fontweight="bold" if i.bold else "normal", color=i.grey)
+        extra = {"family": ["DejaVu Sans Mono", *_other_fonts()] if not i.text.isascii() else "DejaVu Sans Mono"} if i.mono else {}
+        fig.text(i.x / w, i.y / h, i.text, fontsize=i.size, fontweight="bold" if i.bold else "normal", color=i.grey, **extra)
     fig.text(MARGIN / w, 24 / h, _short(name, w - 2 * MARGIN - 80, 7), fontsize=7, color=SOFT)
     fig.text(1 - MARGIN / w, 24 / h, f"Page {number} of {total}", fontsize=7, color=SOFT, ha="right")
     if page.draw:
@@ -624,7 +661,7 @@ def write(data: ReportData | None, path: str | Path) -> Path:
 
 
 def _pages_to(buffer: io.BytesIO, data: ReportData) -> None:
-    pages = [first_page(data), *layout_findings(data), *missing_pages(data), *plot_pages(data), *last_pages(data)]
+    pages = [first_page(data), *layout_findings(data), *missing_pages(data), *plot_pages(data), *last_pages(data), *code_pages(data)]
     with PdfPages(buffer, metadata={"Title": f"Data report: {data.name}"}) as pdf:
         for n, page in enumerate(pages, start=1):
             pdf.savefig(_draw(page, n, len(pages), data.name))

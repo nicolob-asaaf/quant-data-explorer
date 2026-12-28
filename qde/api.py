@@ -39,6 +39,7 @@ CHECK       d = qde.explore(df, target="y")     0/1 target: possible leaks appea
             d.leaks("target", time="date")      features to check before modelling
             d.report()                          one page: what is wrong, changed, open and not checked
             d.report().to_pdf("report.pdf")     the same with the full table and plots, on A4
+FIX         d.fixes()    d.fixes("fixes.py")    pandas code for every finding, to copy and adjust
 CLEAN       d.safe_steps()   d.clean()          list, then apply, the fixes that need no decision
             d.replace("volume", {-999: None})   None means missing
             d.fill("close", "forward fill", by="ticker", order="date")
@@ -228,7 +229,13 @@ class Explorer:
         return profiling.describe_categorical(self._ds.current)
 
     def _issues(self) -> list[quality.Issue]:
-        return self._cached("issues", lambda: quality.summarize(quality.run_checks(self._ds.current, self.target)))
+        return self._cached("issues", self._find_issues)
+
+    def _find_issues(self) -> list[quality.Issue]:
+        from .fixes import attach
+
+        df = self._ds.current
+        return attach(quality.summarize(quality.run_checks(df, self.target)), df, self.target)
 
     def issues(self, column: str | None = None) -> pd.DataFrame:
         """Quality findings: what to fix, what to decide, what to just know. The index is the number to pass to :meth:`rows`."""
@@ -249,14 +256,28 @@ class Explorer:
             raise OperationError(f"There is no finding {issue}. d.issues() lists {len(found)}, numbered from 0.")
         item = found[issue]
         self._say(f"{item.severity}: {item.message}")
-        if "code" in item.meta:
-            self._say(item.meta["code"])
+        if item.code:
+            self._say(item.code)
         if item.check == "Unit errors" and not context:
             return item.details.copy()  # with the values before and after
         if not len(item.rows):
             return item.details.copy() if item.details is not None else pd.DataFrame()
         positions = sorted({p + k for p in item.rows.tolist() for k in range(-context, context + 1) if 0 <= p + k < len(self)})
         return self._ds.current.iloc[positions].copy()
+
+    def fixes(self, path: str | Path | None = None) -> str:
+        """Plain pandas code for every finding, ready to copy. With ``path`` it is also written to a file.
+
+        Lines that run have one sensible reading; choices are comments to switch on.
+        ``d.rows(3)`` prints the code of finding 3 alone.
+        """
+        from .fixes import script
+
+        code = script(self._issues())
+        self._say(code)
+        if path is not None:
+            Path(path).expanduser().write_text(code, encoding="utf-8")
+        return code
 
     def report(self, path: str | Path | None = None) -> Report:
         """One page: what a row is, what is wrong, what changed, what is open and what was not checked.

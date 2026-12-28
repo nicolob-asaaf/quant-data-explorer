@@ -312,7 +312,7 @@ class Publication:
         """A join that only uses what was known at the time."""
         by = f", by={self.entity!r}" if self.entity else ""
         return (
-            "# left = your table with its own date; table = this data\n"
+            "# left is your table with its own date, table is this data\n"
             f"left[{self.event!r}] = pd.to_datetime(left[{self.event!r}])\n"
             f"table[{self.published!r}] = pd.to_datetime(table[{self.published!r}])\n"
             f"joined = pd.merge_asof(\n    left.sort_values({self.event!r}),\n"

@@ -16,7 +16,8 @@ d = qde.load("file.csv")            # read the notes it prints: they list every 
 | 6 | `d.fix_units("close", rows=[30, 77])` | Correct unit errors you agree with. Without `rows`: all that were listed |
 | 7 | `d.time()` and `d.coverage()` | Frequency, gaps, and which identifiers lack dates |
 | 8 | `d.plot("date", "close", color="ticker")` | One argument: distribution. Two: line or scatter. `d.missing()` for gaps |
-| | `d.report().to_pdf("report.pdf")` | The full version on paper, with a plot per flagged column |
+| | `d.report().to_pdf("report.pdf")` | The full version on paper, with a plot per flagged column and code to copy |
+| | `d.fixes()`, `d.fixes("fixes.py")` | Pandas code for every finding. Lines without # have one sensible reading; lines with # are choices |
 | | `qde.explore(df, target="y")`, then `d.auc()` | With a 0/1 target: columns that separate it almost alone |
 | 9 | `d.leaks("target", time="date")` | List features to check **before** modelling |
 | 10 | `d.script("steps.py", plain=True)` | Get the same steps in plain pandas. `d.df` is the clean table |

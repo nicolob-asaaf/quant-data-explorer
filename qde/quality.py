@@ -90,6 +90,7 @@ class Issue:
     meta: dict = field(default_factory=dict)
     priority: str = ""  # fix, decide or just know; follows from the severity unless given
     title: str = ""  # shown instead of ``check``
+    code: str = ""  # plain pandas to start from, written by fixes.attach
 
     def __post_init__(self) -> None:
         self.priority = self.priority or {ERROR: FIX, REVIEW: DECIDE}.get(self.severity, KNOW)
@@ -570,51 +571,52 @@ def bid_ask_pairs(ctx: Context) -> list[tuple[str, str]]:
 def check_impossible(ctx: Context) -> list[Issue]:
     df, issues = ctx.df, []
 
-    def add(cols: list[str], mask: pd.Series, message: str, severity: str = ERROR,
+    def add(cols: list[str], mask: pd.Series, message: str, where: str, severity: str = ERROR,
             fix: str = "Check the source; if it cannot be corrected, set to missing.", check: str = "Impossible values",
             **meta: object) -> None:
         mask = mask.fillna(False).astype(bool)
         if mask.any():
             shown = df.loc[mask.to_numpy(), cols].head(3)
             text = "; ".join(", ".join(f"{c}={v}" for c, v in r.items()) for r in shown.to_dict("records"))
-            issues.append(Issue(check, severity, cols, int(mask.sum()), message, fix, text, _pos(mask), meta=dict(meta)))
+            issues.append(Issue(check, severity, cols, int(mask.sum()), message, fix, text, _pos(mask), meta={"where": where, **meta}))
 
     for col, kind in ctx.kinds.items():
         if kind != NUMERIC or col in ctx.copies or numeric_date_kind(df[col], col):
             continue
-        s, tokens = df[col], name_tokens(col)
+        s, tokens, ref = df[col], name_tokens(col), f"df[{col!r}]"
         if pd.api.types.is_float_dtype(s):
             add([col], pd.Series(np.isinf(s.to_numpy(dtype="float64", na_value=np.nan)), index=s.index),
-                f"`{col}` contains infinite values, usually from a division by zero.", rule="infinite")
+                f"`{col}` contains infinite values, usually from a division by zero.", f"np.isinf({ref})", rule="infinite")
         if tokens & _SIGNED:
             continue
         sentinels = [v for v, _ in sentinel_values(s)]
         body = s.where(~s.isin(sentinels)) if sentinels else s
+        real = f" & ~{ref}.isin({[float(v) for v in sentinels]})" if sentinels else ""  # codes for missing are another finding
         negative = body < 0
         if tokens & _NON_NEGATIVE:
             if negative.mean() < 0.2:
-                add([col], negative, f"`{col}` should not be negative.", rule="negative")
+                add([col], negative, f"`{col}` should not be negative.", f"({ref} < 0){real}", rule="negative")
         elif _is_price(col) and ((body < 0).mean() < 0.2 or len(df) < 5):
             add([col], negative, f"`{col}` is negative. Real for spreads, power and rare futures prints "
-                                 "(oil in April 2020), wrong for shares.", REVIEW, rule="negative")
+                                 "(oil in April 2020), wrong for shares.", f"({ref} < 0){real}", REVIEW, rule="negative")
         if _is_price(col) and 0 < (body == 0).mean() < 0.2:
-            add([col], body == 0, f"`{col}` is zero, which often means no quote rather than a real price.", REVIEW,
+            add([col], body == 0, f"`{col}` is zero, which often means no quote rather than a real price.", f"{ref} == 0", REVIEW,
                 rule="zero")
         if "age" in tokens:
-            add([col], body > 120, f"`{col}` is above 120.", rule="high")
+            add([col], body > 120, f"`{col}` is above 120.", f"({ref} > 120){real}", rule="high")
         if tokens & {"probability", "prob", "weight", "fraction"} and body.max() > 1 and (body > 1).mean() < 0.05:
-            add([col], body > 1, f"`{col}` is above 1 although nearly every value lies between 0 and 1.", REVIEW,
+            add([col], body > 1, f"`{col}` is above 1 although nearly every value lies between 0 and 1.", f"({ref} > 1){real}", REVIEW,
                 rule="high")
         if tokens & {"lat", "latitude"}:
-            add([col], body.abs() > 90, f"`{col}` is outside -90 to 90.", rule="range")
+            add([col], body.abs() > 90, f"`{col}` is outside -90 to 90.", f"({ref}.abs() > 90){real}", rule="range")
         if tokens & {"lon", "lng", "longitude"}:
-            add([col], body.abs() > 180, f"`{col}` is outside -180 to 180.", rule="range")
+            add([col], body.abs() > 180, f"`{col}` is outside -180 to 180.", f"({ref}.abs() > 180){real}", rule="range")
 
     high, low = _find(ctx, "high"), _find(ctx, "low")
     pairs = bid_ask_pairs(ctx)
     if high and low:
         crossed = df[high] < df[low]
-        add([high, low], crossed, f"`{high}` is below `{low}`.")
+        add([high, low], crossed, f"`{high}` is below `{low}`.", f"df[{high!r}] < df[{low!r}]")
         for name in ("open", "close"):
             col = _find(ctx, name)
             if col:
@@ -622,34 +624,36 @@ def check_impossible(ctx: Context) -> list[Issue]:
                 outside = (df[col] > df[high] + slack) | (df[col] < df[low] - slack)
                 add([col, high, low], outside & ~crossed.fillna(False),
                     f"`{col}` lies outside the low-high range. An adjusted close next to unadjusted highs and lows "
-                    "also does this.", ERROR if outside.mean() < 0.05 else REVIEW)
+                    "also does this.", f"(df[{col!r}] > df[{high!r}]) | (df[{col!r}] < df[{low!r}])", ERROR if outside.mean() < 0.05 else REVIEW)
     for bid, ask in pairs:
         crossed = df[bid] > df[ask]
         often = crossed.mean() > 0.2
         add([bid, ask], crossed, f"`{bid}` is above `{ask}` (crossed market)" + (
             f" in {100 * crossed.mean():.0f}% of rows. That is too often to be real: the columns may be swapped or the book rebuilt wrongly."
             if often else ". Possible for an instant across venues, wrong on one venue."),
-            ERROR if often else REVIEW, "Find the cause before using the spread or mid price." if often else
-            "Drop if it lasts or comes from a single venue.")
+            f"df[{bid!r}] > df[{ask!r}]", ERROR if often else REVIEW, "Find the cause before using the spread or mid price." if often else
+            "Drop if it lasts or comes from a single venue.", swapped=often)
 
     now = pd.Timestamp.now()
     dates = {}
     for col in ctx.times:
         ts = as_datetime(df[col])
         dates[col] = ts
+        ref = f"pd.to_datetime(df[{col!r}], errors='coerce')"
         old = ts < pd.Timestamp("1900-01-02")
         epoch = ts.dt.normalize() == pd.Timestamp("1970-01-01")
-        add([col], old, f"`{col}` has dates before 1900.", rule="date")
+        add([col], old, f"`{col}` has dates before 1900.", f"{ref} < '1900-01-02'", rule="date")
         near = (ts - pd.Timestamp("1970-01-01")).abs().between(pd.Timedelta(days=1), pd.Timedelta(days=400)).any()
         if epoch.mean() < 0.05 and not near:  # a series that runs through 1970 is fine
-            add([col], epoch, f"`{col}` falls on 1970-01-01, the value a zero timestamp turns into.", rule="date")
+            add([col], epoch, f"`{col}` falls on 1970-01-01, the value a zero timestamp turns into.", f"{ref}.dt.normalize() == '1970-01-01'", rule="date")
         if not name_tokens(col) & {"expiry", "expiration", "maturity", "due", "end", "settlement", "forecast"}:
-            add([col], ts > now + pd.Timedelta(days=1), f"`{col}` lies in the future.", REVIEW, rule="date")
+            add([col], ts > now + pd.Timedelta(days=1), f"`{col}` lies in the future.", f"{ref} > pd.Timestamp.now()", REVIEW, rule="date")
     for start_name, end_name in (("start", "end"), ("trade", "settlement"), ("open", "close"), ("entry", "exit")):
         a = next((c for c in dates if start_name in name_tokens(c)), None)
         b = next((c for c in dates if end_name in name_tokens(c)), None)
         if a and b and a != b:
-            add([a, b], dates[b] < dates[a], f"`{b}` is earlier than `{a}`.")
+            add([a, b], dates[b] < dates[a], f"`{b}` is earlier than `{a}`.",
+                f"pd.to_datetime(df[{b!r}], errors='coerce') < pd.to_datetime(df[{a!r}], errors='coerce')")
     return issues
 
 
@@ -927,7 +931,7 @@ def check_time_axis(ctx: Context) -> list[Issue]:
         issues.append(Issue("Chronological order", INFO, [col], r.out_of_order,
                             f"Rows are not in time order{f' within each `{entity}`' if entity else ''}.",
                             "Sort before any shift, difference or forward fill.",
-                            f"{r.out_of_order:,} step(s) backwards in time"))
+                            f"{r.out_of_order:,} step(s) backwards in time", meta={"entity": entity}))
     gaps = r.unexplained
     if len(gaps):
         issues.append(Issue("Missing time intervals", REVIEW, [col], int(gaps["missing"].sum()),
@@ -1085,7 +1089,7 @@ def summarize(issues: list[Issue], limit: int = 4) -> list[Issue]:
         out.append(Issue(check, severity, columns, sum(i.count for i in group),
                          f"The same finding in {len(group)} columns or pairs. The first: {group[0].message}", treatment,
                          group[0].examples, rows, details.sort_values("observations", ascending=False, kind="stable").reset_index(drop=True),
-                         meta={"code": "\n".join(codes)} if codes else {}, priority=priority, title=title))
+                         meta={"parts": group} | ({"code": "\n".join(codes)} if codes else {}), priority=priority, title=title))
     return sorted(out, key=_rank)
 
 
@@ -1096,5 +1100,5 @@ def issues_table(issues: list[Issue], n_rows: int) -> pd.DataFrame:
         "columns": ", ".join(map(str, i.columns[:4])) + (f" +{len(i.columns) - 4}" if len(i.columns) > 4 else ""),
         "observations": i.count, "% of rows": round(100 * (i.meta.get("rows_affected", i.count)) / max(n_rows, 1), 2),
         "examples": i.examples, "recommended treatment": i.treatment.replace("`", ""), "explanation": i.message.replace("`", ""),
-        "why it matters": why(i),
+        "why it matters": why(i), "code": i.code,
     } for i in issues])

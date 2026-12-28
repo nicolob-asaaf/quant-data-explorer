@@ -6,6 +6,7 @@ import numpy as np
 import streamlit as st
 
 from qde.cleaning import Dataset
+from qde.fixes import attach
 from qde.loading import to_csv_bytes
 from qde.quality import ERROR, INFO, REVIEW, Issue, issues_table, summarize, why
 
@@ -22,7 +23,7 @@ ICONS = {ERROR: ":material/error:", REVIEW: ":material/help:", INFO: ":material/
 def render(ds: Dataset) -> None:
     df = ds.current
     with st.spinner("Checking the data…"):
-        issues = summarize(S.get_issues(df, ds.version))
+        issues = attach(summarize(S.get_issues(df, ds.version)), df)
     cells = st.columns(3)
     for cell, verdict in zip(cells, (ERROR, REVIEW, INFO)):
         cell.metric(f"{ICONS[verdict]} {verdict}", sum(i.severity == verdict for i in issues), help=HELP[verdict])
@@ -57,8 +58,8 @@ def _detail(ds: Dataset, issue: Issue) -> None:
         st.markdown(f"{ICONS[issue.severity]} **{issue.severity}.** {S.md(issue.message)}")
         st.markdown(S.md(f"**What to do.** {issue.treatment}"))
         st.markdown(S.md(f"**Why it matters.** {why(issue)}"))
-        if "code" in issue.meta:
-            st.code(issue.meta["code"], language="python")
+        if issue.code:
+            st.code(issue.code, language="python")
         if issue.examples:
             st.markdown(S.md(f"**Examples.** {issue.examples}"))
         if issue.details is not None:

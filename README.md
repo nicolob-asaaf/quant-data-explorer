@@ -28,7 +28,8 @@ import qde
 
 d = qde.load("prices.csv")        # or qde.explore(df) for a DataFrame you already have
 d.report()                        # one page: what a row is, what is wrong, what is open, what was not checked
-d.report().to_pdf("report.pdf")   # the same with every finding and one plot per flagged column, on A4
+d.report().to_pdf("report.pdf")   # every finding, one plot per flagged column, and the code to fix each one, on A4
+d.fixes("fixes.py")               # the same code as a file: plain pandas with your column names
 d.issues()                        # every finding, why it matters and what to do; d.rows(3) shows the rows of finding 3
 d.clean()                         # only fixes with one sensible reading
 d.fix_units("close")              # your decision: correct the unit errors it listed
