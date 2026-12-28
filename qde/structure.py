@@ -10,10 +10,81 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .parsing import ENTITY_TOKENS, ID_TOKENS, TIME_TOKENS, as_datetime, is_row_number, is_text, name_tokens, safe_nunique
+from .parsing import (
+    ENTITY_TOKENS, ID_TOKENS, TIME_TOKENS, as_datetime, infer_text_type, is_row_number, is_text, name_tokens, parse_datetime, parse_numeric,
+    safe_nunique,
+)
 from .profiling import duplicate_mask, find_time_columns
 
 GROUP_TOKENS = {"day", "date", "week", "month", "session", "group", "household", "patient", "match", "event", "batch", "loan", "order"}
+
+
+FOOTER_WORDS = {"total", "totals", "subtotal", "sum", "average", "mean", "grand", "source", "sources", "note", "notes"}
+SUMMARY_WORDS = {"total", "totals", "grand total", "subtotal", "sum", "average", "mean"}
+
+
+# --------------------------------------------------------------------------- 0. rows that are not data
+def non_data_rows(df: pd.DataFrame) -> tuple[str, np.ndarray]:
+    """(column, positions) of footers and totals between the data.
+
+    A footer has text where the other rows have an identifier, and almost nothing in the
+    other columns. A row with an ordinary identifier and many gaps is a real row. Totals
+    in the last five rows count even when they are filled in.
+    """
+    n, width = df.shape
+    none = "", np.array([], dtype=int)
+    if n < 5:
+        return none
+    column, found = "", set()
+    for col in df.columns[:5]:  # the word Total at the foot of the table
+        tail = df[col].tail(5)
+        hit = tail.map(lambda v: isinstance(v, str) and v.strip().rstrip(":").casefold() in SUMMARY_WORDS).to_numpy(dtype=bool)
+        if n > 5 and hit.any() and int(df[col].isin(tail[hit]).sum()) <= 5:
+            column, found = col, set((np.flatnonzero(hit) + n - len(tail)).tolist())
+            break
+    if width >= 3:
+        empty = df.isna().to_numpy().sum(axis=1)
+        few = np.flatnonzero((empty >= max(2, 0.8 * (width - 1))) & (empty < width))
+        if 0 < len(few) <= max(min(10, 0.2 * n), 0.01 * n) and np.median(empty) <= 0.5 * width:
+            named = [c for c in df.columns if name_tokens(c) & (ID_TOKENS | ENTITY_TOKENS)]
+            for col in list(dict.fromkeys([*named, *df.columns[:3]])):
+                if not is_text(df[col]):
+                    continue
+                values = df[col].iloc[few]
+                others = df[col].drop(df.index[few]) if df.index.is_unique else df[col]
+                others = others.dropna().head(5_000)
+                odd = _not_like(values, others)
+                if odd.any():
+                    column = column or col
+                    found |= set(few[odd].tolist())
+                    break
+    return (column, np.array(sorted(found), dtype=int)) if found else none
+
+
+def _not_like(values: pd.Series, others: pd.Series) -> np.ndarray:
+    """Which values are sentences or totals, although the column holds identifiers?"""
+    text = values.astype("string")
+    filled = text.notna().to_numpy(dtype=bool)
+    if others.empty or not filled.any():
+        return np.zeros(len(values), dtype=bool)
+    kind = infer_text_type(others)
+    if kind == "numeric":
+        return filled & parse_numeric(values).values.isna().to_numpy(dtype=bool)
+    if kind == "datetime":
+        return filled & parse_datetime(values).values.isna().to_numpy(dtype=bool)
+
+    def sentence(s: pd.Series) -> np.ndarray:
+        return s.str.strip().str.contains(r"\s", regex=True).fillna(False).to_numpy(dtype=bool)
+
+    def footer(s: pd.Series) -> np.ndarray:
+        return s.str.strip().str.casefold().str.extract(r"^([a-z]+)")[0].isin(FOOTER_WORDS).to_numpy(dtype=bool)
+
+    usual = others.astype("string")
+    out = np.zeros(len(values), dtype=bool)
+    for looks in (sentence, footer):
+        if looks(usual).mean() < 0.01:
+            out |= looks(text)
+    return out & filled
 
 
 # --------------------------------------------------------------------------- 1. hidden copies

@@ -6,6 +6,9 @@ observations that are merely unusual:
 * ``ERROR``  - almost certainly wrong (negative volume, high below low, "N/A" in a number column)
 * ``REVIEW`` - could be wrong or could be real; needs a decision
 * ``INFO``   - valid, but worth knowing before using the data
+
+The *priority* says what to do about it: ``fix`` (there is one right thing to do),
+``decide`` (it depends on what the data means) or ``just know``.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from . import structure, temporal
+from . import plain, structure, temporal
 from .parsing import (
     ENTITY_TOKENS, ID_TOKENS, NULL_TOKENS, SOFT_NULL_TOKENS, as_datetime, infer_text_type, is_id_name, is_identifier,
     holds_lists, is_row_number, is_saved_index, is_text, name_tokens,
@@ -29,13 +32,17 @@ from .profiling import (
 )
 
 ERROR, REVIEW, INFO = "Likely error", "Needs review", "Good to know"
+FIX, DECIDE, KNOW = "fix", "decide", "just know"
+PRIORITY_ORDER = {FIX: 0, DECIDE: 1, KNOW: 2}
 #: Why each kind of finding matters. Shown with every finding.
 WHY = {
     "Missing values": "Averages and models silently skip or drop these rows.",
     "Empty columns": "They add nothing and make row-wise drops delete everything.",
     "Blank rows": "They count as observations but hold no information.",
     "Placeholder for missing": "The code is treated as a real number or category and distorts every statistic.",
-    "Summary rows": "A total among the rows doubles sums and distorts averages.",
+    "Summary rows": "A total among the rows doubles sums, and a footer adds a missing value to every column.",
+    "Rare categories": "A model learns little from a few rows, and a new sample may not have the value at all.",
+    "Possible leak": "A column recorded after the outcome makes a model look excellent and fail in use.",
     "Saved row numbers": "It can look predictive when the file is sorted.",
     "Duplicate rows": "Repeated rows count twice and can sit in both train and test.",
     "Copies hidden by an identifier": "The same event counts twice, and copies can sit in both train and test.",
@@ -81,6 +88,23 @@ class Issue:
     rows: np.ndarray = field(default_factory=lambda: np.array([], dtype=int))
     details: pd.DataFrame | None = None
     meta: dict = field(default_factory=dict)
+    priority: str = ""  # fix, decide or just know; follows from the severity unless given
+    title: str = ""  # shown instead of ``check``
+
+    def __post_init__(self) -> None:
+        self.priority = self.priority or {ERROR: FIX, REVIEW: DECIDE}.get(self.severity, KNOW)
+
+    @property
+    def label(self) -> str:
+        return self.title or self.check
+
+
+def why(issue: Issue) -> str:
+    return WHY.get(issue.title) or WHY.get(issue.check, "")
+
+
+def _rank(issue: Issue) -> tuple[int, int]:
+    return PRIORITY_ORDER[issue.priority], SEVERITY_ORDER[issue.severity]
 
 
 def _pos(mask: pd.Series | np.ndarray) -> np.ndarray:
@@ -157,10 +181,10 @@ def check_placeholders(ctx: Context) -> list[Issue]:
             for value, mask in sentinel_values(s):
                 issues.append(Issue(
                     "Placeholder for missing", ERROR if value < 0 or abs(value) >= 99_999 else REVIEW, [col], int(mask.sum()),
-                    f"`{col}` contains {value:.15g} {int(mask.sum()):,} times, far from every other value. "
-                    "It looks like a code for missing.",
-                    "Replace with a real missing value before computing any statistic.",
-                    f"{value:.15g}", _pos(mask), meta={"values": [value]}))
+                    f"`{col}` is {value:.15g} in {int(mask.sum()):,} rows, far from the other values: a possible code for missing.",
+                    f"Ask what it means. If it stands for unknown, d.replace({col!r}, {{{value:.15g}: None}}) before computing any statistic.",
+                    f"{value:.15g}", _pos(mask), meta={"values": [value]}, title="Possible code for missing",
+                    priority=FIX if value <= -99 or value >= 99_999 else DECIDE))
     return issues
 
 
@@ -195,6 +219,35 @@ def sentinel_values(s: pd.Series) -> list[tuple[float, pd.Series]]:
             far = value < lo - 0.5 * gap or value > hi + 0.5 * gap
         if far:
             out.append((float(value), mask.fillna(False)))
+    return out + _edge_codes(s, v.astype("float64"), {c for c, _ in out})
+
+
+def _edge_codes(s: pd.Series, v: pd.Series, known: set[float]) -> list[tuple[float, pd.Series]]:
+    """Codes that are the exact minimum or maximum, repeat, and lie far from the bulk of the column.
+
+    Unlike the test above this one also works next to a long honest tail, such as debt
+    ratios of several hundred before a code of 999.
+    """
+    out = []
+    for value in dict.fromkeys((float(v.min()), float(v.max()))):
+        nines = abs(value) >= 999 and bool(re.fullmatch(r"-?9+", f"{value:.0f}")) and value == round(value)
+        if value in known or not (nines or value in (-1.0, 0.0)):
+            continue
+        rest = v[v != value]
+        hits = len(v) - len(rest)
+        if hits < 3 or len(rest) < 5 or hits > 0.5 * len(v):
+            continue
+        lo, hi = float(rest.min()), float(rest.max())
+        if nines:
+            q1, q3 = rest.quantile(0.25), rest.quantile(0.75)
+            beside = int((rest - value).abs().le(0.1 * abs(value)).sum())
+            code = abs(value - rest.median()) > 10 * max(q3 - q1, 1e-12) and beside < hits
+        elif value == -1:  # counts and scores that never go below zero otherwise
+            code = lo >= 0 and hi >= 5 and rest.nunique() >= 5 and bool((rest == rest.round()).all())
+        else:  # a score of zero where the lowest real score is far above
+            code = hits <= 0.02 * len(v) and lo > 0.5 * (hi - lo) and not _is_price(s.name)
+        if code:
+            out.append((value, (s == value).fillna(False)))
     return out
 
 
@@ -376,9 +429,10 @@ def check_types(ctx: Context) -> list[Issue]:
             kind = numeric_date_kind(s, col)
             if kind:
                 label = "YYYYMMDD numbers" if kind == "YYYYMMDD" else "Excel day numbers" if kind == "excel" else f"epoch timestamps ({kind})"
+                code = plain.dates(s)
                 issues.append(Issue("Invalid data type", REVIEW, [col], int(s.notna().sum()),
-                                    f"`{col}` stores dates as {label}.", "Convert to a datetime.",
-                                    _ex(s.dropna().head(3)), meta={"to": "datetime"}))
+                                    f"`{col}` stores dates as {label}.", f"Convert to a datetime: {code}",
+                                    _ex(s.dropna().head(3)), meta={"to": "datetime", "code": code}))
             continue
         if not is_text(s):
             continue
@@ -401,8 +455,10 @@ def check_types(ctx: Context) -> list[Issue]:
                     "Invalid data type", REVIEW if p.leading_zeros or extra else INFO, [col], p.n_ok,
                     f"`{col}` holds numbers stored as text.{extra}"
                     + (" Leading zeros suggest a code, not a quantity." if p.leading_zeros else ""),
-                    "Keep as text if it is a code." if p.leading_zeros else "Convert to a number.",
-                    _ex(s.dropna().head(200), 4), meta={"to": "numeric"}))
+                    "Keep as text if it is a code." if p.leading_zeros else
+                    "Leave it, unless you join with a table that stores it as a number." if is_id_name(col) and not extra else "Convert to a number.",
+                    _ex(s.dropna().head(200), 4), meta={"to": "numeric"},
+                    priority="" if p.leading_zeros or extra else KNOW if is_id_name(col) else FIX))
         elif inferred == "boolean":
             issues.append(Issue("Invalid data type", INFO, [col], int(s.notna().sum()),
                                 f"`{col}` is a true/false flag stored as text.", "Convert to boolean.",
@@ -429,20 +485,30 @@ def check_dates(ctx: Context) -> list[Issue]:
         if p.conflict or p.ambiguous:
             why = ("some rows can only be day-first and others only month-first" if p.conflict
                    else "no value settles whether day or month comes first")
+            first = next(e for e in p.examples if re.match(r"\d{1,2}[/-]\d{1,2}[/-]", e))
+            choices = [(name, order, parse_datetime(pd.Series([first]), dayfirst=order).values.iloc[0])
+                       for name, order in (("day first", True), ("month first", False))]
+            code = "\n".join(f"# {name}: {first} becomes {'an error' if pd.isna(day) else day.date()}\n# " +
+                             plain.to_datetime_call(s, order).replace("\n", "\n# ") for name, order, day in choices)
             issues.append(Issue(
                 "Ambiguous dates", ERROR if p.conflict else REVIEW, [col], sum(p.formats.get(k, 0) for k in
                                                                                ("a/b/YYYY", "a-b-YYYY")),
                 f"`{col}` has dates such as 03/04/2024 and {why}.",
-                "Confirm the convention with the data owner, then convert with an explicit order.",
-                _ex(s.dropna()), meta={"to": "datetime", "ask_order": True}))
+                "Confirm the convention with the data owner, then run one of the two pd.to_datetime calls that d.rows() prints for this finding.",
+                _ex(s.dropna()), meta={"to": "datetime", "ask_order": True, "code": code}, priority=DECIDE))
         if len(p.formats) > 1:
             issues.append(Issue(
                 "Inconsistent date formats", ERROR, [col], int(sum(p.formats.values()) - max(p.formats.values())),
                 f"`{col}` mixes {len(p.formats)} date formats ({listing}).",
-                "Convert to a datetime, which removes the difference.", _ex(p.examples), meta={"to": "datetime"}))
+                "Convert to a datetime, which removes the difference: d.clean() does it when every format is certain. "
+                "d.rows() on this finding prints the pd.to_datetime code.", _ex(p.examples),
+                meta={"to": "datetime"} | ({} if p.conflict or p.ambiguous else {"code": plain.dates(s)})))
         elif not (p.conflict or p.ambiguous):
+            code = plain.to_datetime_call(s)
+            run = f"Run {code}. d.clean() does the same." if "\n" not in code else \
+                "d.clean() converts it, and d.rows() on this finding prints the pd.to_datetime code."
             issues.append(Issue("Invalid data type", INFO, [col], p.n_ok, f"`{col}` holds dates stored as text, as in every CSV file.",
-                                "Convert to a datetime: d.clean() does it.", _ex(s.dropna().head(3)), meta={"to": "datetime"}))
+                                run, _ex(s.dropna().head(3)), meta={"to": "datetime", "code": code}, title="Dates stored as text", priority=FIX))
         offsets = s.dropna().astype(str).str.extract(r":\d{2}(?:\.\d+)?\s*(Z|UTC|[+-]\d{2}:?\d{2})$")[0].dropna()
         if offsets.nunique() > 1:
             changes = int((offsets != offsets.shift()).sum()) - 1
@@ -468,6 +534,17 @@ _NON_NEGATIVE = {"volume", "vol", "qty", "quantity", "size", "shares", "count", 
                  "distance", "duration", "trades", "spread", "volatility", "variance", "std", "n"}
 _PRICE = {"price", "px", "open", "high", "low", "close", "bid", "ask", "mid", "vwap", "strike", "settle", "last"}
 _SIGNED = {"change", "chg", "diff", "delta", "return", "returns", "ret", "pnl", "net", "imbalance", "zscore", "log"}
+
+
+_STRONG_PRICE = {"price", "px", "bid", "ask", "vwap"}
+_PRICE_WORDS = {"adj", "adjusted", "unadjusted", "day", "daily", "prev", "previous", "usd", "eur", "gbp", "chf", "jpy"}
+
+
+def _is_price(name: object) -> bool:
+    """'open', 'high' or 'last' mean a price on their own, but not in open_accounts or last_payment_amount."""
+    tokens = name_tokens(name)
+    others = {t for t in tokens - _PRICE - _PRICE_WORDS if not t.isdigit()}
+    return bool(tokens & _STRONG_PRICE) or bool(tokens & _PRICE) and not others
 
 
 def _find(ctx: Context, *names: str) -> str | None:
@@ -517,10 +594,10 @@ def check_impossible(ctx: Context) -> list[Issue]:
         if tokens & _NON_NEGATIVE:
             if negative.mean() < 0.2:
                 add([col], negative, f"`{col}` should not be negative.", rule="negative")
-        elif tokens & _PRICE and ((body < 0).mean() < 0.2 or len(df) < 5):
+        elif _is_price(col) and ((body < 0).mean() < 0.2 or len(df) < 5):
             add([col], negative, f"`{col}` is negative. Real for spreads, power and rare futures prints "
                                  "(oil in April 2020), wrong for shares.", REVIEW, rule="negative")
-        if tokens & _PRICE and 0 < (body == 0).mean() < 0.2:
+        if _is_price(col) and 0 < (body == 0).mean() < 0.2:
             add([col], body == 0, f"`{col}` is zero, which often means no quote rather than a real price.", REVIEW,
                 rule="zero")
         if "age" in tokens:
@@ -657,21 +734,9 @@ def check_outliers(ctx: Context) -> list[Issue]:
 
 
 # --------------------------------------------------------------------------- columns and categories
-SUMMARY_WORDS = {"total", "totals", "grand total", "subtotal", "sum", "average", "mean"}
-
-
-def check_summary_rows(ctx: Context) -> list[Issue]:
-    """Totals at the foot of the table, and saved row numbers."""
+def check_saved_index(ctx: Context) -> list[Issue]:
+    """Row numbers that were written to the file."""
     issues, n = [], len(ctx.df)
-    if n > 5:
-        for col in ctx.df.columns[:5]:
-            tail = ctx.df[col].tail(5)
-            hit = tail.map(lambda v: isinstance(v, str) and v.strip().rstrip(":").casefold() in SUMMARY_WORDS).astype(bool)
-            if hit.any() and int(ctx.df[col].isin(tail[hit]).sum()) <= 5:
-                rows = np.flatnonzero(hit.to_numpy()) + n - len(tail)
-                issues.append(Issue("Summary rows", ERROR, [col], len(rows), "The last rows hold totals, not observations.",
-                                    "Remove them before computing anything.", _ex(tail[hit]), rows))
-                break
     numbers = [c for c in ctx.df.columns if is_saved_index(ctx.df[c], c)]
     if numbers:
         issues.append(Issue("Saved row numbers", INFO, numbers, n, "The column only counts the rows, probably a saved index.",
@@ -771,9 +836,10 @@ def check_categories(ctx: Context) -> list[Issue]:
                     and _canonical(str(v)) not in variants and str(v).strip().lower() not in tokens]
             if rare and len(rare) <= len(counts) / 2:
                 mask = s.isin(rare)
-                issues.append(Issue("Unexpected categories", REVIEW, [col], int(mask.sum()),
-                                    f"`{col}` has {len(rare)} value(s) seen in 0.2% of rows or fewer.",
-                                    "Check against the list of values the column should have.", _ex(rare), _pos(mask)))
+                issues.append(Issue("Unexpected categories", INFO, [col], int(mask.sum()),
+                                    f"`{col}` has {len(rare)} rare value(s), each in 0.2% of rows or fewer. None is spelled like a common one.",
+                                    "Nothing to correct. For a model, consider grouping them, because they have few rows.", _ex(rare), _pos(mask),
+                                    meta={"rare": rare}, title="Rare categories"))
     return issues
 
 
@@ -889,19 +955,79 @@ def check_time_axis(ctx: Context) -> list[Issue]:
 
 
 CHECKS: list[Callable[[Context], list[Issue]]] = [
-    check_missing, check_placeholders, check_summary_rows, check_duplicate_rows, check_hidden_copies,
+    check_missing, check_placeholders, check_saved_index, check_duplicate_rows, check_hidden_copies,
     check_duplicate_ids, check_row_groups, check_unit_errors, check_publication, check_types, check_dates,
     check_impossible, check_outliers, check_categories, check_formatting, check_constant, check_duplicate_columns,
     check_time_axis,
 ]
 
 
-def run_checks(df: pd.DataFrame) -> list[Issue]:
-    """Run every check, most serious findings first."""
+def run_checks(df: pd.DataFrame, target: str | None = None) -> list[Issue]:
+    """Run every check, most urgent findings first.
+
+    Rows that are not data are reported once and left out of all other checks. With a 0/1
+    ``target``, every column is also measured alone against it.
+    """
     if df.empty:
         return []
-    if df.shape[1] > WIDE:
-        return _run_wide(df)
+    issues: list[Issue] = []
+    kept = np.arange(len(df))
+    try:
+        column, extra = structure.non_data_rows(df)
+        if len(extra) and len(extra) < len(df):
+            kept = np.setdiff1d(kept, extra)
+            issues.append(Issue(
+                "Summary rows", ERROR, [column], len(extra),
+                f"{len(extra):,} row(s) hold a total or a footer in `{column}` instead of an observation. All other findings leave them out.",
+                f"Remove them: d.drop_rows({df.index[extra].tolist()!r})" if len(extra) <= 10 else
+                "Remove them: d.drop_rows() takes the row numbers that d.rows() shows for this finding.",
+                _ex(df[column].iloc[extra]), extra[:MAX_ROWS_KEPT], title="Rows that are not data"))
+    except Exception as exc:  # the other checks still run, on all rows
+        issues.append(_failed("rows that are not data", exc))
+    data = df if len(kept) == len(df) else df.iloc[kept]
+    found = _run_wide(data) if df.shape[1] > WIDE else _run_all(data)
+    if target is not None and target in data.columns:
+        try:
+            found += check_target(data, target)
+        except Exception as exc:
+            found.append(_failed("each column against the target", exc))
+    for issue in found:  # positions refer to the full table again
+        issue.rows = kept[issue.rows]
+    return sorted(issues + found, key=_rank)
+
+
+def _failed(name: str, exc: Exception) -> Issue:
+    return Issue("Check failed", REVIEW, [], 0, f"{name}: {type(exc).__name__}: {' '.join(str(exc).split())[:200]}",
+                 "Look at this aspect by hand.", name)
+
+
+def check_target(df: pd.DataFrame, target: str) -> list[Issue]:
+    """Columns that separate a 0/1 target almost alone. A question to ask, never a reason to drop them automatically."""
+    from .leaks import AUC_HIGH, is_binary, single_auc
+
+    if not is_binary(df[target]):
+        return []
+    issues = []
+    y = df[target]
+    for row in single_auc(df, target).to_dict("records"):
+        col, auc, filled = row["column"], row["AUC"], row["AUC of being filled in"]
+        question = "possible leak: was this known at prediction time?"
+        if auc > AUC_HIGH or auc < 1 - AUC_HIGH:
+            text = f"`{col}` alone separates `{target}` with an AUC of {auc:.3f} (0.5 is chance): {question}"
+            groups = df[col].groupby(y.astype("float64").to_numpy())
+            shown = "; ".join(f"{target}={int(k)}: {_ex(g.dropna().head(1))}" for k, g in groups)
+        elif filled > AUC_HIGH or filled < 1 - AUC_HIGH:
+            text = f"Whether `{col}` is filled in separates `{target}` with an AUC of {filled:.3f} (0.5 is chance): {question}"
+            rate = df[col].notna().groupby(y.astype("float64").to_numpy()).mean()
+            shown = "; ".join(f"{target}={int(k)}: filled in {100 * v:.0f}% of rows" for k, v in rate.items())
+        else:
+            continue
+        issues.append(Issue("Possible leak", REVIEW, [col], row["rows"], text,
+                            f"Find out when `{col}` is recorded. If that is after the outcome, leave it out of the model yourself: nothing was dropped.", shown))
+    return issues
+
+
+def _run_all(df: pd.DataFrame) -> list[Issue]:
     issues: list[Issue] = []
     ctx = Context(df, {}, [], [], {}, np.zeros(len(df), dtype=bool))
 
@@ -910,8 +1036,7 @@ def run_checks(df: pd.DataFrame) -> list[Issue]:
         try:
             return make()
         except Exception as exc:  # any surprise in the data must not hide the other findings
-            issues.append(Issue("Check failed", REVIEW, [], 0, f"{name}: {type(exc).__name__}: {' '.join(str(exc).split())[:200]}",
-                                "Look at this aspect by hand.", name))
+            issues.append(_failed(name, exc))
             return None
 
     ctx.kinds = attempt("column types", lambda: kinds(df)) or {}  # type: ignore[assignment]
@@ -923,47 +1048,53 @@ def run_checks(df: pd.DataFrame) -> list[Issue]:
     ctx.copies = attempt("identical columns", lambda: {b for _, b in identical_columns(df)}) or set()  # type: ignore[assignment]
     for check in CHECKS:
         issues += attempt(check.__name__.removeprefix("check_").replace("_", " "), lambda c=check: c(ctx)) or []  # type: ignore[operator, misc]
-    return sorted(issues, key=lambda i: SEVERITY_ORDER[i.severity])
+    return issues
 
 
 def _run_wide(df: pd.DataFrame) -> list[Issue]:
     """Very wide tables: missing values everywhere, the other checks on evenly spaced columns."""
     keep = sorted({*range(20), *np.linspace(0, df.shape[1] - 1, WIDE - 20).astype(int).tolist()})
-    part = [i for i in run_checks(df.iloc[:, keep]) if i.check not in ("Missing values", "Empty columns", "Blank rows", "Duplicate rows",
+    part = [i for i in _run_all(df.iloc[:, keep]) if i.check not in ("Missing values", "Empty columns", "Blank rows", "Duplicate rows",
                                                                         "Copies hidden by an identifier", "Rows that belong together")]
     ctx = Context(df, {}, [], [], {}, np.zeros(len(df), dtype=bool))
     note = Issue("Many columns", INFO, [], df.shape[1],
                  f"{df.shape[1]:,} columns: missing values were counted in all of them, the other checks looked at {len(keep)} "
                  "evenly spaced ones.", "Select the columns you need, or transpose or unpivot the table.", f"{df.shape[1]:,} columns")
-    return sorted([*check_missing(ctx), *part, note], key=lambda i: SEVERITY_ORDER[i.severity])
+    return [*check_missing(ctx), *part, note]
 
 
 def summarize(issues: list[Issue], limit: int = 4) -> list[Issue]:
     """Merge the same finding in more than ``limit`` columns into one, with a table of the columns."""
-    groups: dict[tuple[str, str], list[Issue]] = {}
+    groups: dict[tuple[str, ...], list[Issue]] = {}
     for issue in issues:
-        groups.setdefault((issue.check, issue.severity), []).append(issue)
+        groups.setdefault((issue.check, issue.severity, issue.priority, issue.title), []).append(issue)
     out = []
-    for (check, severity), group in groups.items():
-        if len(group) <= limit or check in ("Impossible values", "Unit errors"):
+    for (check, severity, priority, title), group in groups.items():
+        if len(group) <= limit or check in ("Impossible values", "Unit errors", "Possible leak"):
             out.extend(group)
             continue
         columns = list(dict.fromkeys(c for i in group for c in i.columns))
         rows = np.unique(np.concatenate([i.rows for i in group]))[:MAX_ROWS_KEPT].astype(int)
         details = pd.DataFrame({"columns": [", ".join(map(str, i.columns)) for i in group], "observations": [i.count for i in group],
                                 "examples": [i.examples for i in group], "finding": [i.message.replace("`", "") for i in group]})
+        treatment, codes = group[0].treatment, [i.meta["code"] for i in group if "code" in i.meta]
+        if len({i.treatment for i in group}) > 1:
+            treatment += " The other columns need the same step."
+        if len(codes) > 1:
+            treatment += " d.rows() on this finding prints the code for all of them."
         out.append(Issue(check, severity, columns, sum(i.count for i in group),
-                         f"The same finding in {len(group)} columns or pairs. The first: {group[0].message}", group[0].treatment,
-                         group[0].examples, rows, details.sort_values("observations", ascending=False, kind="stable").reset_index(drop=True)))
-    return out
+                         f"The same finding in {len(group)} columns or pairs. The first: {group[0].message}", treatment,
+                         group[0].examples, rows, details.sort_values("observations", ascending=False, kind="stable").reset_index(drop=True),
+                         meta={"code": "\n".join(codes)} if codes else {}, priority=priority, title=title))
+    return sorted(out, key=_rank)
 
 
 def issues_table(issues: list[Issue], n_rows: int) -> pd.DataFrame:
     """Flat table of findings, for display or export."""
     return pd.DataFrame([{
-        "verdict": i.severity, "problem": i.check,
+        "priority": i.priority, "verdict": i.severity, "problem": i.label,
         "columns": ", ".join(map(str, i.columns[:4])) + (f" +{len(i.columns) - 4}" if len(i.columns) > 4 else ""),
         "observations": i.count, "% of rows": round(100 * (i.meta.get("rows_affected", i.count)) / max(n_rows, 1), 2),
         "examples": i.examples, "recommended treatment": i.treatment.replace("`", ""), "explanation": i.message.replace("`", ""),
-        "why it matters": WHY.get(i.check, ""),
+        "why it matters": why(i),
     } for i in issues])

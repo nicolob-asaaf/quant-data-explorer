@@ -276,12 +276,18 @@ class Overview:
 
 
 def overview(df: pd.DataFrame) -> Overview:
-    """Everything needed for the first look at a dataset."""
+    """Everything needed for the first look at a dataset. Footers and totals are left out of the figures."""
+    from .structure import non_data_rows
+
+    total, memory = len(df), float(df.memory_usage(deep=True).sum() / 1e6)
+    _, extra = non_data_rows(df)
+    if len(extra):
+        df = df.drop(df.index[extra]) if df.index.is_unique else df[~np.isin(np.arange(total), extra)]
     summary = column_summary(df)
     cells = max(df.size, 1)
     missing = int(df.isna().to_numpy().sum()) if df.size else 0
     result = Overview(
-        rows=len(df), columns=df.shape[1], memory_mb=float(df.memory_usage(deep=True).sum() / 1e6),
+        rows=total, columns=df.shape[1], memory_mb=memory,
         missing_cells=missing, missing_pct=100 * missing / cells,
         duplicate_rows=int(duplicate_mask(df).sum()) if len(df) else 0,
         kinds=dict(zip(summary["column"], summary["kind"])) if len(summary) else {},
@@ -289,6 +295,9 @@ def overview(df: pd.DataFrame) -> Overview:
         key=find_key(df), summary=summary,
     )
     result.sentences = _describe(df, result)
+    if len(extra):
+        verb = "row is" if len(extra) == 1 else "rows are"
+        result.sentences.insert(1, f"{len(extra):,} {verb} not data but footers or totals. They are left out of these figures.")
     return result
 
 

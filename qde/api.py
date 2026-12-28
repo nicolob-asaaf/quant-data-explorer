@@ -34,8 +34,11 @@ PLOT        d.plot("close")                     histogram, bar or line, chosen f
             d.charts()                          a suggested set
             d.missing()  d.missing("heatmap")   missingno: matrix, bar, heatmap, dendrogram
             d.correlation()                     static=True on any chart: matplotlib instead of Plotly
-CHECK       d.leaks("target", time="date")      features to check before modelling
+CHECK       d = qde.explore(df, target="y")     0/1 target: possible leaks appear in d.issues()
+            d.auc()                             how well each column alone separates it
+            d.leaks("target", time="date")      features to check before modelling
             d.report()                          one page: what is wrong, changed, open and not checked
+            d.report().to_pdf("report.pdf")     the same with the full table and plots, on A4
 CLEAN       d.safe_steps()   d.clean()          list, then apply, the fixes that need no decision
             d.replace("volume", {-999: None})   None means missing
             d.fill("close", "forward fill", by="ticker", order="date")
@@ -77,12 +80,13 @@ def _list(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
 
 def load(path: str | Path, sheet: str | int | None = None, delimiter: str | None = None,
          header_row: int | str | None = loading.AUTO,
-         quiet: bool = False) -> Explorer:
+         quiet: bool = False, target: str | None = None) -> Explorer:
     """Load CSV or other delimited text, Excel, Parquet, Feather or JSON, also compressed.
 
     ``header_row`` is found by itself; set the 0-based line with the column names, or
     ``None`` if the file has no names, when the notes show a wrong guess. For a workbook with
     several sheets, choose one with ``sheet`` (name or position); the first is the default.
+    ``target`` names a 0/1 column to measure every other column against.
     """
     tables = loading.load_file(path, delimiter=delimiter, header_row=header_row)
     names = [t.name.split(" · ", 1)[-1] for t in tables]
@@ -98,7 +102,7 @@ def load(path: str | Path, sheet: str | int | None = None, delimiter: str | None
     table = tables[position]
     if len(tables) > 1 and sheet is None:
         table.notes.append(f"Loaded the first sheet of {', '.join(names)}. Choose another with sheet=.")
-    out = Explorer(table.df, table.name, table.notes, quiet)
+    out = Explorer(table.df, table.name, table.notes, quiet, target)
     options = "".join(f", {k}={v!r}" for k, v in (("delimiter", delimiter),) if v is not None)
     if header_row != loading.AUTO:
         options += f", header_row={header_row!r}"
@@ -107,13 +111,16 @@ def load(path: str | Path, sheet: str | int | None = None, delimiter: str | None
     return out
 
 
-def explore(df: pd.DataFrame, name: str = "data", quiet: bool = False) -> Explorer:
-    """Explore an existing DataFrame. It is copied, so yours never changes."""
+def explore(df: pd.DataFrame, name: str = "data", quiet: bool = False, target: str | None = None) -> Explorer:
+    """Explore an existing DataFrame. It is copied, so yours never changes.
+
+    With a 0/1 ``target``, columns that separate it almost alone are listed as possible leaks.
+    """
     if not isinstance(df, pd.DataFrame):
         raise TypeError(f"Expected a DataFrame, got {type(df).__name__}. Use qde.load() for files.")
     notes: list[str] = []
     code = ["df = df.copy()  # your DataFrame"]
-    out = Explorer(loading._tidy(df.copy(), notes, code), name, notes, quiet)
+    out = Explorer(loading._tidy(df.copy(), notes, code), name, notes, quiet, target)
     out._ds.plain_load = "\n".join(code)
     return out
 
@@ -125,7 +132,11 @@ def _frame(data: Explorer | pd.DataFrame) -> pd.DataFrame:
 class Explorer:
     """One dataset with its original, current version, undo history and log."""
 
-    def __init__(self, df: pd.DataFrame, name: str = "data", notes: list[str] | None = None, quiet: bool = False) -> None:
+    def __init__(self, df: pd.DataFrame, name: str = "data", notes: list[str] | None = None, quiet: bool = False,
+                 target: str | None = None) -> None:
+        if target is not None:
+            ops._need(df, target)
+        self.target = target
         self._ds = cleaning.Dataset(name, df, notes or [])
         self._load_code = ""
         self._path = "YOUR_FILE"
@@ -134,6 +145,13 @@ class Explorer:
         self._told = False
         for note in self._ds.notes:
             self._say(note)
+        if target is not None and not self._binary_target():
+            self._say(f"The target '{target}' is not 0/1, so the AUC of each column is not computed. d.leaks() works with any target.")
+
+    def _binary_target(self) -> bool:
+        from .leaks import is_binary
+
+        return self.target in self._ds.current.columns and is_binary(self._ds.current[self.target])
 
     # ---------------------------------------------------------------- state
     @property
@@ -210,10 +228,10 @@ class Explorer:
         return profiling.describe_categorical(self._ds.current)
 
     def _issues(self) -> list[quality.Issue]:
-        return self._cached("issues", lambda: quality.summarize(quality.run_checks(self._ds.current)))
+        return self._cached("issues", lambda: quality.summarize(quality.run_checks(self._ds.current, self.target)))
 
     def issues(self, column: str | None = None) -> pd.DataFrame:
-        """Quality findings, worst first. The index is the number to pass to :meth:`rows`."""
+        """Quality findings: what to fix, what to decide, what to just know. The index is the number to pass to :meth:`rows`."""
         found = self._issues()
         if not found:
             self._say("No problems found by the automatic checks.")
@@ -240,12 +258,15 @@ class Explorer:
         positions = sorted({p + k for p in item.rows.tolist() for k in range(-context, context + 1) if 0 <= p + k < len(self)})
         return self._ds.current.iloc[positions].copy()
 
-    def report(self, path: str | Path | None = None) -> str:
-        """One page: what a row is, what is wrong, what changed, what is open and what was not checked."""
+    def report(self, path: str | Path | None = None) -> Report:
+        """One page: what a row is, what is wrong, what changed, what is open and what was not checked.
+
+        The result is text. ``d.report().to_pdf("report.pdf")`` writes the full version for printing.
+        """
         from .report import build
 
         o = self._cached("overview", lambda: profiling.overview(self._ds.current))
-        text = build(self._ds, o, self._issues())
+        text = build(self._ds, o, self._issues(), self.target)
         self._say(text)
         if path is not None:
             Path(path).expanduser().write_text(text + "\n", encoding="utf-8")
@@ -411,7 +432,19 @@ class Explorer:
         self._say("missingno is not installed, so this is drawn with matplotlib.")
         return basic.missing(self._ds.current, name)
 
-    def leaks(self, target: str, time: str | None = None, by: str | None = None) -> pd.DataFrame:
+    def auc(self) -> pd.DataFrame:
+        """How well each column alone separates the 0/1 target: 0.5 is chance, 1 or 0 is perfect."""
+        from .leaks import single_auc
+        from .structure import non_data_rows
+
+        if self.target is None:
+            raise OperationError("Name the target first: qde.explore(df, target=\"column\").")
+        df = self._ds.current
+        ops._need(df, self.target)
+        _, extra = non_data_rows(df)
+        return single_auc(df[[i not in set(extra.tolist()) for i in range(len(df))]] if len(extra) else df, self.target)
+
+    def leaks(self, target: str | None = None, time: str | None = None, by: str | None = None) -> pd.DataFrame:
         """Features worth checking before you predict ``target``: near copies, future values, very high correlation.
 
         ``time`` is needed to look for future values; the first date column is used if there is one.
@@ -419,6 +452,9 @@ class Explorer:
         """
         from .leaks import check_leaks
 
+        target = target or self.target
+        if target is None:
+            raise OperationError("Name the target: d.leaks(\"column\").")
         df = self._ds.current
         ops._need(df, [c for c in (target, time, by) if c])
         times = [t for t in profiling.find_time_columns(df) if t != target]

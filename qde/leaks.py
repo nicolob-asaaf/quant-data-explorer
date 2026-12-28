@@ -77,6 +77,74 @@ def _purity(feature: pd.Series, target: np.ndarray) -> tuple[float, float]:
     return float(table.max(axis=1).sum() / table.to_numpy().sum()), float(table.sum(axis=0).max() / table.to_numpy().sum())
 
 
+def is_binary(s: pd.Series) -> bool:
+    """A 0/1 or true/false column in which both values occur."""
+    if not (pd.api.types.is_bool_dtype(s) or pd.api.types.is_numeric_dtype(s)):
+        return False
+    return set(s.dropna().astype("float64").unique()) == {0.0, 1.0}
+
+
+def _signed_auc(x: np.ndarray, yes: np.ndarray, enough: int = 5) -> float:
+    """Chance that a random 1 has a higher value than a random 0; ties count half. NaN with too few rows."""
+    ok = np.isfinite(x)
+    x, yes = x[ok], yes[ok]
+    n1, n0 = int(yes.sum()), int((~yes).sum())
+    if n1 < enough or n0 < enough:
+        return float("nan")
+    return float((_ranks(x)[yes].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def _category_score(s: pd.Series, yes: np.ndarray, folds: int = 5) -> np.ndarray:
+    """Share of ones per category, measured on the other rows only.
+
+    Measured on itself, a column of unique texts would separate any target perfectly.
+    """
+    codes, uniques = pd.factorize(s, use_na_sentinel=True)
+    size, base = len(uniques), yes.mean()
+    fold = np.random.default_rng(0).permutation(len(s)) % folds
+    score = np.full(len(s), np.nan)
+    filled = codes >= 0
+    ones, rows = np.bincount(codes[filled], yes[filled], size), np.bincount(codes[filled], minlength=size)
+    for k in range(folds):
+        here = filled & (fold == k)
+        other_ones = ones - np.bincount(codes[here], yes[here], size)
+        other_rows = rows - np.bincount(codes[here], minlength=size)
+        score[here] = ((other_ones + base) / (other_rows + 1))[codes[here]]
+    return score
+
+
+def single_auc(df: pd.DataFrame, target: str) -> pd.DataFrame:
+    """AUC of every column alone against a 0/1 target, strongest first.
+
+    Numbers and dates are used as they are, so below 0.5 means "lower for the ones".
+    Categories are replaced by the share of ones in the other rows. Missing values are
+    left out; whether a value is there at all is measured separately.
+    """
+    if not is_binary(df[target]):
+        raise OperationError(f"The target '{target}' must be 0/1 with both values present. Create one first, for example with d.create().")
+    part = df[df[target].notna().to_numpy()]
+    yes = part[target].astype("float64").to_numpy() == 1
+    rows = []
+    for col in part.columns:
+        if col == target:
+            continue
+        s = part[col]
+        x, how = _numbers(s), "value"
+        if x is not None:
+            values = x.to_numpy()
+        elif pd.api.types.is_datetime64_any_dtype(s) or is_text(s) and infer_text_type(s) == "datetime":
+            ts, how = as_datetime(s), "date"
+            values = np.where(ts.notna(), (ts - pd.Timestamp("2000-01-01")).dt.total_seconds(), np.nan)
+        else:
+            values, how = _category_score(s.astype("string"), yes), "share of ones per category"
+        there = s.notna().to_numpy()
+        rows.append({"column": col, "AUC": round(_signed_auc(values, yes), 4),
+                     "AUC of being filled in": round(_signed_auc(there.astype("float64"), yes), 4), "rows": int(there.sum()), "measured on": how})
+    out = pd.DataFrame(rows, columns=["column", "AUC", "AUC of being filled in", "rows", "measured on"])
+    strength = (out[["AUC", "AUC of being filled in"]] - 0.5).abs().max(axis=1)
+    return out.loc[strength.sort_values(ascending=False, kind="stable").index].reset_index(drop=True)
+
+
 def check_leaks(df: pd.DataFrame, target: str, time: str | None = None, entity: str | None = None) -> pd.DataFrame:
     """One row per feature worth checking. See :meth:`qde.Explorer.leaks`."""
     y_raw = df[target]

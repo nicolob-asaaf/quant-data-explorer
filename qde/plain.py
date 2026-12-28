@@ -19,7 +19,7 @@ from .parsing import (
 _EXACT = {  # formats that pandas can read with one explicit pattern
     "YYYY-MM-DD": (r"\d{4}-\d{2}-\d{2}", "%Y-%m-%d"), "YYYY/MM/DD": (r"\d{4}/\d{2}/\d{2}", "%Y/%m/%d"),
     "YYYY.MM.DD": (r"\d{4}\.\d{2}\.\d{2}", "%Y.%m.%d"), "DD.MM.YYYY": (r"\d{2}\.\d{2}\.\d{4}", "%d.%m.%Y"),
-    "YYYYMMDD": (r"\d{8}", "%Y%m%d"), "YYYY-MM": (r"\d{4}-\d{2}", "%Y-%m"),
+    "YYYYMMDD": (r"\d{8}", "%Y%m%d"), "YYYY-MM": (r"\d{4}-\d{2}", "%Y-%m"), "Mon-YYYY": (r"[A-Za-z]{3}-\d{4}", "%b-%Y"),
     "a/b/YYYY": (r"\d{2}/\d{2}/\d{4}", "%d/%m/%Y"), "a-b-YYYY": (r"\d{2}-\d{2}-\d{4}", "%d-%m-%Y"),
 }
 _STARTS = {
@@ -77,6 +77,10 @@ def dates(s: pd.Series, dayfirst: bool | None = None, target: str | None = None,
             parts.append(f"pd.Series(pd.PeriodIndex({only}.str.replace(r'[- ]', '', regex=True), freq='Q').to_timestamp(), index=df.index)")
             continue
         exact = _EXACT.get(label)
+        if label == "Mon-YYYY" and not mine.str.fullmatch(exact[0]).all():
+            short = r"text.str.replace(r'(?i)^([a-z]{3})[a-z]*\.?[- /]', r'\1-', regex=True)"
+            parts.append(f"pd.to_datetime({short}, format='%b-%Y', errors='coerce')")
+            continue
         if exact and mine.str.fullmatch(exact[0]).all():
             order = exact[1] if first or not label.startswith("a") else exact[1].replace("%d", "%_").replace("%m", "%d").replace("%_", "%m")
             parts.append(f"pd.to_datetime(text, format={order!r}, errors='coerce')")
@@ -91,6 +95,59 @@ def dates(s: pd.Series, dayfirst: bool | None = None, target: str | None = None,
         lines.append(f"{target} = {parts[0]}{end}")
         lines += [f"{target} = {target}.fillna({p}{end})" for p in parts[1:]]
     return "\n".join(lines)
+
+
+def _format_of(label: str, text: pd.Series, dayfirst: bool) -> str | None:
+    """One strptime pattern for texts of one format, with their time of day; None if a single pattern cannot say it."""
+    if label not in _EXACT or label == "YYYYMMDD" and not text.str.fullmatch(r"\d{8}").all():
+        return None
+    pattern = _EXACT[label][1]
+    if label.startswith("a") and not dayfirst:
+        pattern = pattern.replace("%d", "%_").replace("%m", "%d").replace("%_", "%m")
+    if label.startswith("a") and text.str.contains(r"^\d+[/-]\d+[/-]\d{2}(?:\D|$)").all():
+        pattern = pattern.replace("%Y", "%y")
+    for sep in (" ", "T"):
+        for tail, clock in ((r"\d{2}:\d{2}", "%H:%M"), (r"\d{2}:\d{2}:\d{2}", "%H:%M:%S"), (r"\d{2}:\d{2}:\d{2}\.\d+", "%H:%M:%S.%f")):
+            if text.str.fullmatch(r"[^ T]+" + sep + tail).all():
+                return f"{pattern}{sep}{clock}"
+    return pattern
+
+
+def _others(label: str, dayfirst: bool) -> list[str]:
+    """Patterns worth trying when the format's usual one does not fit: month names and 12-hour clocks."""
+    if "Mon" in label and label != "Mon-YYYY":
+        days = [f"%d{sep}{month}{sep}{year}" for sep in "- /" for month in ("%b", "%B") for year in ("%Y", "%y")]
+        return [*days, "%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y"]
+    if label.startswith("a"):
+        sep = "-" if "-" in label else "/"
+        day = sep.join(["%d", "%m"] if dayfirst else ["%m", "%d"])
+        return [f"{day}{sep}{year} {clock}" for year in ("%Y", "%y") for clock in ("%I:%M:%S %p", "%I:%M %p")]
+    return []
+
+
+def to_datetime_call(s: pd.Series, dayfirst: bool | None = None) -> str:
+    """The ``pd.to_datetime`` line for one text column, checked against qde's own reading.
+
+    Falls back to the longer code of :func:`dates` when one format is not enough.
+    """
+    col = str(s.name)
+    parsed = parse_datetime(s, dayfirst=dayfirst)
+    uniques = unique_values(s)
+    raw = uniques.astype(str)
+    text = raw.str.strip()
+    good = parse_datetime(uniques, dayfirst=parsed.dayfirst).values.reset_index(drop=True)
+    if len(parsed.formats) == 1 and good.notna().any():
+        label = next(iter(parsed.formats))
+        valid = text[good.notna().to_numpy()]
+        for pattern in dict.fromkeys(filter(None, [_format_of(label, valid, bool(parsed.dayfirst)), *_others(label, bool(parsed.dayfirst))])):
+            if pd.to_datetime(valid.head(50), format=pattern, errors="coerce").isna().any():
+                continue
+            read = pd.to_datetime(text, format=pattern, errors="coerce").reset_index(drop=True)
+            if getattr(read.dt, "tz", None) is None and read.astype("datetime64[ns]").equals(good.astype("datetime64[ns]")):
+                strip = ".str.strip()" if (raw != text).any() else ""
+                coerce = "" if good.notna().all() else ", errors='coerce'"
+                return f"df[{col!r}] = pd.to_datetime(df[{col!r}]{strip}, format={pattern!r}{coerce})"
+    return dates(s, dayfirst)
 
 
 def numbers(s: pd.Series, result: pd.Series) -> str:

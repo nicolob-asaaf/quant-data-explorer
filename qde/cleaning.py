@@ -390,7 +390,7 @@ def suggest(df: pd.DataFrame, issues: list[Issue], entity: str | None = None, ti
             out.append(Suggestion(f"{', '.join(cols)}: only counts the rows", issue.message,
                                   [LEAVE, Option("Remove", lambda d, t=cols: ops.drop_columns(d, t))], columns=cols))
         elif issue.check == "Summary rows" and integer_labels:
-            out.append(Suggestion("Totals at the end of the table", issue.message, [Option("Remove these rows", remove(issue.rows)), LEAVE],
+            out.append(Suggestion(f"{issue.count:,} row(s) that are not data", issue.message, [Option("Remove these rows", remove(issue.rows)), LEAVE],
                                   rows=issue.rows, columns=cols))
         elif issue.check == "Placeholder for missing":
             values = issue.meta.get("values", [])

@@ -28,10 +28,14 @@ import qde
 
 d = qde.load("prices.csv")        # or qde.explore(df) for a DataFrame you already have
 d.report()                        # one page: what a row is, what is wrong, what is open, what was not checked
+d.report().to_pdf("report.pdf")   # the same with every finding and one plot per flagged column, on A4
 d.issues()                        # every finding, why it matters and what to do; d.rows(3) shows the rows of finding 3
 d.clean()                         # only fixes with one sensible reading
 d.fix_units("close")              # your decision: correct the unit errors it listed
 d.leaks("target", time="date")    # features to check before modelling
+
+d = qde.explore(df, target="y")   # with a 0/1 target, columns that separate it almost alone become findings
+d.auc()                           # how well each column alone separates it (0.5 is chance)
 d.missing()                       # missingno
 d.script("steps.py", plain=True)  # the same steps in plain pandas
 clean = d.df                      # a normal DataFrame
@@ -74,7 +78,7 @@ yourself: `d.time("col_0", by="col_1")`.
 ## The first five minutes with a new file
 
 1. **Overview**: read the summary sentences. What does one row represent? Which columns are stored as the wrong type?
-2. **Data Quality**: go through *Likely error* first. Select a row to see the observations, and turn on
+2. **Data Quality**: go through the priority *fix* first, then *decide*. Select a row to see the observations, and turn on
    *Show the two rows before and after* to tell a spike from a real move.
 3. **Cleaning → Safe automatic**: apply, so dates and numbers have their real types.
 4. **Data Explorer → Time**: frequency, unexplained gaps, coverage by identifier.
@@ -131,6 +135,18 @@ Measured on 1 million rows × 15 columns with 2 CPU cores: overview 3 s, quality
 
 Tests: `python -m pytest`
 
+## Priorities
+
+Every finding has one, and `d.issues()` is sorted by it.
+
+| Priority | Meaning | Examples |
+|---|---|---|
+| fix | There is one right thing to do | footers and totals among the rows, dates stored as text, high below low |
+| decide | It depends on what the data means | 999 as the largest value, 01/12/2015, possible leaks, missing values |
+| just know | Nothing to correct | rare but valid categories, skewed columns |
+
+Nothing is removed or replaced because of a priority. Rows that are not data are left out of the other checks but stay in the table until you drop them.
+
 ## What it does not detect
 
 - Copies that differ slightly, such as an amount changed by 0.01.
@@ -140,6 +156,8 @@ Tests: `python -m pytest`
 - Whether a big move was real, and splits or dividends that were not adjusted.
 - Missing names, such as delisted companies, and values that were revised later.
 - Leaks that need two columns together, or that come from how the data was built.
+- Codes for missing that look like ordinary values, such as 999 in a column that runs from 0 to 5,000.
+- Footers in a column of free text, or footers with most other columns filled in (except a total in the last five rows).
 - What an anonymous column means. Roles are guessed from names and values, so check the notes.
 
 [RESULTS.md](RESULTS.md) lists what was found and missed on tables with planted errors. The tables were made for this package, so real data will be harder.

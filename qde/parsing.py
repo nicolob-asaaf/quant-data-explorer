@@ -183,7 +183,8 @@ def parse_numeric(s: pd.Series) -> NumberParse:
 
 # --------------------------------------------------------------------------- dates
 _TIME = r"(?:[T ]\s*\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?\s*(?:[AaPp][Mm])?\s*(?:Z|UTC|[+-]\d{2}:?\d{2})?)?$"
-_MON = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_MON = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+        r"|nov(?:ember)?|dec(?:ember)?)\.?")
 _DATE_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
     ("YYYY-MM-DD", re.compile(r"^\d{4}-\d{1,2}-\d{1,2}" + _TIME)),
     ("YYYY/MM/DD", re.compile(r"^\d{4}/\d{1,2}/\d{1,2}" + _TIME)),
@@ -194,6 +195,7 @@ _DATE_FAMILIES: list[tuple[str, re.Pattern[str]]] = [
     ("YYYYMMDD", re.compile(r"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$")),
     ("YYYY-MM", re.compile(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$")),
     ("YYYYQn", re.compile(r"^(?:19|20)\d{2}[- ]?Q[1-4]$")),
+    ("Mon-YYYY", re.compile(r"^" + _MON + r"[- /](?:19|20)\d{2}$", re.I)),
     ("DD Mon YYYY", re.compile(r"^\d{1,2}[ -]" + _MON + r"[ ,-]+\d{2,4}" + _TIME, re.I)),
     ("Mon DD, YYYY", re.compile(r"^" + _MON + r" \d{1,2},? \d{4}" + _TIME, re.I)),
 ]
@@ -283,6 +285,8 @@ def _parse_datetime(s: pd.Series, dayfirst: bool | None = None) -> DateParse:
             parsed[mask] = _to_dt(chunk, format="%Y%m%d")
         elif label == "YYYY-MM":
             parsed[mask] = _to_dt(chunk, format="%Y-%m")
+        elif label == "Mon-YYYY":
+            parsed[mask] = _to_dt(chunk.str.replace(r"^([A-Za-z]{3})[a-z]*\.?[- /]", r"\1-", regex=True, case=False), format="%b-%Y")
         elif label == "YYYYQn":
             quarters = pd.PeriodIndex(chunk.str.replace(r"[- ]", "", regex=True), freq="Q")
             parsed[mask] = pd.Series(quarters.to_timestamp(), index=chunk.index).astype("datetime64[ns]")

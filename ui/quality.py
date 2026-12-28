@@ -7,7 +7,7 @@ import streamlit as st
 
 from qde.cleaning import Dataset
 from qde.loading import to_csv_bytes
-from qde.quality import ERROR, INFO, REVIEW, WHY, Issue, issues_table, summarize
+from qde.quality import ERROR, INFO, REVIEW, Issue, issues_table, summarize, why
 
 from . import state as S
 
@@ -38,7 +38,7 @@ def render(ds: Dataset) -> None:
     overview = issues_table(shown, len(df))
     st.caption("Select a row to inspect the observations behind it.")
     event = st.dataframe(
-        overview[["verdict", "problem", "columns", "observations", "% of rows", "examples", "recommended treatment"]],
+        overview[["priority", "verdict", "problem", "columns", "observations", "% of rows", "examples", "recommended treatment"]],
         width="stretch", hide_index=True, height=min(520, 38 + 35 * len(overview)), on_select="rerun",
         selection_mode="single-row", key=f"quality:table:{ds.version}:{'-'.join(chosen or [])}",
         column_config={"examples": st.column_config.TextColumn(width="medium"),
@@ -53,10 +53,10 @@ def _detail(ds: Dataset, issue: Issue) -> None:
     df = ds.current
     with st.container(border=True):
         names = ", ".join(f"`{c}`" for c in issue.columns[:6]) + (" …" if len(issue.columns) > 6 else "")
-        st.markdown(S.md(f"#### {issue.check}{': ' + names if names else ''}"))
+        st.markdown(S.md(f"#### {issue.label}{': ' + names if names else ''}"))
         st.markdown(f"{ICONS[issue.severity]} **{issue.severity}.** {S.md(issue.message)}")
         st.markdown(S.md(f"**What to do.** {issue.treatment}"))
-        st.markdown(S.md(f"**Why it matters.** {WHY.get(issue.check, '')}"))
+        st.markdown(S.md(f"**Why it matters.** {why(issue)}"))
         if "code" in issue.meta:
             st.code(issue.meta["code"], language="python")
         if issue.examples:
