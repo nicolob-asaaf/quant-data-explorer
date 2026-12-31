@@ -395,3 +395,18 @@ def infer_text_type(s: pd.Series, sample: int = 5_000, threshold: float = 0.8) -
     if parse_numeric(v).rate >= threshold:
         return "numeric"
     return None
+
+
+PERIOD_TOKENS = {"day", "week", "month", "quarter", "year", "period", "session", "season", "round", "wave", "step", "hour"}
+
+
+def is_period_number(s: pd.Series, name: object) -> bool:
+    """Whole numbers that count days or other periods, such as date_id, day, week_number or year."""
+    tokens = name_tokens(name)
+    if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s) or tokens & {"of", "since", "until", "to", "per", "in"}:
+        return False
+    named = "date" in tokens or tokens & PERIOD_TOKENS and (len(tokens) == 1 or tokens & {"id", "idx", "index", "no", "nr", "num", "number"})
+    if not named or safe_nunique(s) < (5 if tokens & {"year", "quarter", "season", "round", "wave", "period"} else 10):
+        return False
+    v = s.dropna()
+    return not pd.api.types.is_float_dtype(s) or bool(np.isfinite(v).all() and (v == v.round()).all())

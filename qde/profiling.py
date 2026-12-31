@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .parsing import (
-    ENTITY_TOKENS, ID_TOKENS, TIME_TOKENS, holds_lists, infer_text_type, is_row_number, is_text, name_tokens, numeric_date_kind, safe_nunique,
+    ENTITY_TOKENS, ID_TOKENS, TIME_TOKENS, holds_lists, infer_text_type, is_period_number, is_row_number, is_text, name_tokens, numeric_date_kind, safe_nunique,
 )
 
 #: Names of columns that complete a key next to an identifier or date.
@@ -192,6 +192,8 @@ def find_entity_columns(df: pd.DataFrame) -> list[str]:
         named = bool(tokens & (ENTITY_TOKENS | ID_TOKENS))
         if pd.api.types.is_numeric_dtype(s) and not tokens & ID_TOKENS:
             continue
+        if is_period_number(s, col) or tokens & {"date", "time", "day"} and not tokens & ENTITY_TOKENS:
+            continue  # date_id and time_id number the days, not the assets
         if not named or (is_text(s) and infer_text_type(s, sample=500) in ("datetime", "numeric", "boolean")):
             continue
         u = safe_nunique(s)
@@ -237,7 +239,8 @@ def find_key(df: pd.DataFrame, max_size: int = 3, max_candidates: int = 8) -> li
         s, tokens = clean[col], name_tokens(col)
         if is_row_number(s) and not tokens & ID_TOKENS and (str(col).startswith("Unnamed") or tokens & {"index", "row"}):
             continue  # a saved index says nothing about what a row is
-        roleless = (col not in times and col not in entities and not is_row_number(df[col])
+        clock = pd.api.types.is_integer_dtype(s) and tokens & {"second", "seconds", "minute", "minutes", "hour", "bucket", "slot"}
+        roleless = (not clock and not is_period_number(s, col) and col not in times and col not in entities and not is_row_number(df[col])
                     and not tokens & (ID_TOKENS | ENTITY_TOKENS | TIME_TOKENS | KEY_TOKENS))
         if s.isna().mean() > 0.05 or (roleless and pd.api.types.is_numeric_dtype(s)):
             continue
@@ -330,8 +333,16 @@ def _describe(df: pd.DataFrame, o: Overview) -> list[str]:
         col = o.entity_columns[0]
         n = safe_nunique(df[col])
         shape = "a panel: " if o.time_columns else ""
+        from .temporal import days_table, find_panels
+
+        same = ""
+        for panel in find_panels(df, o.time_columns, o.entity_columns, limit=1):
+            if panel[0] == col:
+                table, total = days_table(df, *panel)
+                short = int((table["missing"] > 0).sum())
+                same = f" {short:,} of them lack{'s' if short == 1 else ''} some of the {total:,} dates in `{panel[1]}`." if short else f" All have the same {total:,} dates in `{panel[1]}`."
         out.append(f"The data looks like {shape}{n:,} distinct `{col}` values, "
-                   f"{len(df) / n:,.0f} rows each on average.")
+                   f"{len(df) / n:,.0f} rows each on average.{same}")
     hidden = o.summary[o.summary["looks like"].str.contains("stored as text|YYYYMMDD|epoch|Excel")]
     if len(hidden):
         items = ", ".join(f"`{r['column']}` ({r['looks like']})" for _, r in hidden.head(5).iterrows())

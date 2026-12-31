@@ -12,7 +12,7 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from .parsing import as_datetime
+from .parsing import as_datetime, holds_lists, is_period_number, is_text, numeric_date_kind, safe_nunique
 
 DAY = pd.Timedelta(days=1)
 
@@ -240,6 +240,125 @@ def coverage(df: pd.DataFrame, time_col: str, entity_col: str) -> pd.DataFrame:
     out["ends early"] = out["hi"] < len(calendar) - 1
     out = out.rename(columns={"e": entity_col}).sort_values(["coverage %", "rows"], kind="stable")
     return out[columns].reset_index(drop=True)
+
+
+def _days(df: pd.DataFrame, period: str) -> pd.Series:
+    """The day of each row: a calendar day, or the number in a column such as date_id."""
+    s = df[period]
+    return s if is_period_number(s, period) and numeric_date_kind(s, period) is None else as_datetime(s).dt.normalize()
+
+
+def _pairs(df: pd.DataFrame, entity: str, day: pd.Series) -> pd.DataFrame:
+    return pd.DataFrame({"e": df[entity].to_numpy(), "t": day.to_numpy()}).dropna().drop_duplicates()
+
+
+def find_panels(df: pd.DataFrame, times: list[str], entities: list[str], limit: int = 3) -> list[tuple[str, str]]:
+    """(identifier, date column) pairs in which most identifiers are there on most dates, as in a table of stocks by day.
+
+    In a table of purchases nobody appears every day, so there is nothing to compare. A
+    column whose name does not say identifier counts when it tells apart the rows of one moment.
+    """
+    periods = times[:1] or [c for c in df.columns if is_period_number(df[c], c)][:1]
+    if not periods or len(df) < 20:
+        return []
+    period, n = periods[0], len(df)
+    day = _days(df, period)
+    named = [e for e in entities if e != period][:5]
+    others = []
+    if not named:
+        moment = as_datetime(df[period]) if period in times else day
+        repeats = moment.duplicated(keep=False).mean() > 0.5  # with one row per moment there is a single series
+        for c in df.columns if repeats else []:
+            s = df[c]
+            if c == period or c in times or not (is_text(s) or isinstance(s.dtype, pd.CategoricalDtype) or pd.api.types.is_integer_dtype(s)) or holds_lists(s):
+                continue
+            if 2 <= safe_nunique(s) <= n / 10 and pd.DataFrame({"c": s.to_numpy(), "m": moment.to_numpy()}).duplicated().mean() < 0.01:
+                others.append(c)
+    out: list[tuple[str, str]] = []
+    for entity in named + others:
+        pairs = _pairs(df, entity, day)
+        total, each = pairs["t"].nunique(), pairs["e"].value_counts()
+        if total < 5 or len(each) < 2 or each.median() < 0.5 * total:
+            continue
+        if (each == total).mean() < 0.2 and each.median() < 0.9 * total:
+            continue  # hardly anyone is there every time: people who come and go, not a table with holes
+        if any(len(df[[entity, e]].drop_duplicates()) <= max(len(each), safe_nunique(df[e])) for e, _ in out):
+            continue  # ticker and isin say the same, and a sector follows from its stock
+        out.append((entity, period))
+        if len(out) == limit:
+            break
+    return out
+
+
+def date_name(value: object) -> str:
+    """2024-01-08 for a date, 57 for a day number."""
+    if isinstance(value, pd.Timestamp):
+        return str(value.date())
+    return str(int(value)) if isinstance(value, (float, np.floating)) else str(value)
+
+
+def presence(df: pd.DataFrame, entity: str, period: str, rows: int = 50, columns: int = 480) -> tuple[np.ndarray, list[str], list[str], str]:
+    """Which identifier has which date, for a map: (grid, identifiers, dates, note on what is left out).
+
+    With more dates than ``columns`` several share one, which counts as missing when any of them is.
+    """
+    table, total = days_table(df, entity, period)
+    note = f"The {rows} of {len(table):,} with most dates missing." if len(table) > rows else ""
+    shown = table[entity].head(rows)
+    pairs = _pairs(df, entity, _days(df, period))
+    codes, calendar = pd.factorize(pairs["t"], sort=True)
+    grid = np.zeros((len(shown), total), dtype=bool)
+    at = pd.Series(np.arange(len(shown)), index=pd.Index(shown.to_numpy()))
+    where = pairs["e"].map(at).to_numpy(dtype="float64", na_value=np.nan)
+    ok = np.isfinite(where)
+    grid[where[ok].astype(int), codes[ok]] = True
+    if total > columns:
+        size = int(np.ceil(total / columns))
+        starts = np.arange(0, total, size)
+        grid = np.logical_and.reduceat(grid, starts, axis=1)
+        calendar = calendar[starts]
+        note += f"{' ' if note else ''}Each column covers {size} dates and is white if any of them is missing."
+    return grid, [str(e) for e in shown], [date_name(c) for c in pd.Index(calendar)], note
+
+
+def rows_per_day(df: pd.DataFrame, entity: str, period: str) -> tuple[int, int, int]:
+    """(usual number of rows of one identifier on one date, pairs with fewer, all pairs); usual is 0 when there is no fixed number."""
+    sizes = pd.DataFrame({"e": df[entity].to_numpy(), "t": _days(df, period).to_numpy()}).groupby(["e", "t"], observed=True).size()
+    if sizes.empty:
+        return 0, 0, 0
+    usual = int(sizes.mode().iloc[0])
+    return (usual if (sizes == usual).mean() >= 0.8 else 0), int((sizes < usual).sum()), len(sizes)
+
+
+def skipped_numbers(df: pd.DataFrame, period: str) -> list[int]:
+    """Day numbers that nobody has, although the numbers before and after exist."""
+    s = df[period]
+    if not is_period_number(s, period) or numeric_date_kind(s, period) is not None:
+        return []
+    have = np.unique(s.dropna().to_numpy().astype("int64"))
+    span = int(have[-1] - have[0]) + 1
+    return np.setdiff1d(np.arange(have[0], have[-1] + 1), have).tolist() if span <= 1.5 * len(have) else []
+
+
+def days_table(df: pd.DataFrame, entity: str, period: str) -> tuple[pd.DataFrame, int]:
+    """Days of each identifier against all days in the table, the least complete first, and the number of days."""
+    pairs = _pairs(df, entity, _days(df, period))
+    codes, calendar = pd.factorize(pairs["t"], sort=True)
+    pairs["code"] = codes
+    total = len(calendar)
+    out = pairs.groupby("e", observed=True).agg(days=("code", "size"), first=("t", "min"), last=("t", "max"), lo=("code", "min"), hi=("code", "max")).reset_index()
+    out.insert(2, "missing", total - out["days"])
+    out["days before its first"], out["days after its last"] = out["lo"], total - 1 - out["hi"]
+    out["gaps in between"] = out["missing"] - out["days before its first"] - out["days after its last"]
+    named = [date_name(c) for c in pd.Index(calendar)]
+    lack = {}
+    for e, own in pairs[pairs["e"].isin(out.loc[out["missing"] > 0, "e"])].groupby("e", observed=True)["code"]:
+        gone = np.setdiff1d(np.arange(total), own.to_numpy())
+        runs = np.split(gone, np.flatnonzero(np.diff(gone) > 1) + 1)
+        shown = [", ".join(named[k] for k in r) if len(r) < 3 else f"{named[r[0]]} to {named[r[-1]]}" for r in runs[:10]]
+        lack[e] = ", ".join(shown) + (f" and {len(runs) - 10:,} more stretches" if len(runs) > 10 else "")
+    out["missing days"] = out["e"].map(lack).astype(object).where(out["missing"] > 0, "")
+    return out.drop(columns=["lo", "hi"]).sort_values("missing", ascending=False, kind="stable").rename(columns={"e": entity}).reset_index(drop=True), total
 
 
 def missing_for_entity(df: pd.DataFrame, time_col: str, entity_col: str, entity: object) -> pd.DataFrame:

@@ -15,6 +15,7 @@ d = qde.load("file.csv")            # read the notes it prints: they list every 
 | 5 | `d.replace("income", {99999999: None})` | Turn a code into a missing value |
 | 6 | `d.fix_units("close", rows=[30, 77])` | Correct unit errors you agree with. Without `rows`: all that were listed |
 | 7 | `d.time()` and `d.coverage()` | Frequency, gaps, and which identifiers lack dates |
+| | `d.days()` | Does every stock have the same days, also with day numbers such as `date_id` |
 | 8 | `d.plot("date", "close", color="ticker")` | One argument: distribution. Two: line or scatter. `d.missing()` for gaps |
 | | `d.report().to_pdf("report.pdf")` | The full version on paper, with a plot per flagged column and code to copy |
 | | `d.fixes()`, `d.fixes("fixes.py")` | Pandas code for every finding. Lines without # have one sensible reading; lines with # are choices |

@@ -36,6 +36,8 @@ d.fix_units("close")              # your decision: correct the unit errors it li
 d.leaks("target", time="date")    # features to check before modelling
 
 d = qde.explore(df, target="y")   # with a 0/1 target, columns that separate it almost alone become findings
+d.days()                          # does every stock (store, sensor) have the same dates? which ones are missing?
+d.missing("days")                 # the same as a map: black = there, white = missing
 d.auc()                           # how well each column alone separates it (0.5 is chance)
 d.missing()                       # missingno
 d.script("steps.py", plain=True)  # the same steps in plain pandas
@@ -159,6 +161,7 @@ Nothing is removed or replaced because of a priority. Rows that are not data are
 - Leaks that need two columns together, or that come from how the data was built.
 - Codes for missing that look like ordinary values, such as 999 in a column that runs from 0 to 5,000.
 - Footers in a column of free text, or footers with most other columns filled in (except a total in the last five rows).
+- Whether every stock has the same days, when the day is a number under a name without *date*, *day*, *week*, *month*, *year* or similar. Name both: `d.days(by=..., date=...)`.
 - What an anonymous column means. Roles are guessed from names and values, so check the notes.
 
 [RESULTS.md](RESULTS.md) lists what was found and missed on tables with planted errors. The tables were made for this package, so real data will be harder.

@@ -53,9 +53,9 @@ def missing_figure(df: pd.DataFrame, view: str = "Matrix", max_rows: int = 5_000
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if view == "Matrix":
-            ax = msno.matrix(df, color=RGB, sparkline=True, **common)
+            ax = msno.matrix(df, color=(0, 0, 0), sparkline=True, **common)
         elif view == "Bar":
-            ax = msno.bar(df, color=BLUE, **common)
+            ax = msno.bar(df, color="black", **common)
         elif view == "Heatmap":
             ax = msno.heatmap(df, cmap="RdBu", **common)
         else:

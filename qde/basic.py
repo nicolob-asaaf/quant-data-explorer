@@ -207,18 +207,44 @@ def missing(df: pd.DataFrame, view: str, max_rows: int = 300, max_columns: int =
         return _square(df[[c for c in df.columns if 0 < share[c] < 1]].isna().astype(float).corr(), "Do columns go missing together?")
     if view == "Bar":
         fig, ax = _axes("Filled cells per column", "", "rows", (10, 4))
-        ax.bar(names, df.notna().sum().to_numpy(), color=BLUE)
+        ax.bar(names, df.notna().sum().to_numpy(), color="black")
     else:
         blocks = min(len(df), max_rows)
         edges = np.linspace(0, len(df), blocks + 1).astype(int)
         filled = np.minimum.reduceat(df.notna().to_numpy().astype(int), edges[:-1], axis=0)  # one gap makes the whole block white
         note = f"; each line stands for about {len(df) // blocks:,} rows, white if any is missing" if blocks < len(df) else ""
         fig, ax = _axes(f"Missing values (white) by position in the file{note}", "", "row", (10, 4.5))
-        ax.imshow(filled, aspect="auto", interpolation="nearest", cmap=colors.ListedColormap(["#ffffff", BLUE]), vmin=0, vmax=1,
+        ax.imshow(filled, aspect="auto", interpolation="nearest", cmap=colors.ListedColormap(["#ffffff", "#000000"]), vmin=0, vmax=1,
                   extent=(-0.5, len(names) - 0.5, len(df), 0))
         for i in range(1, len(names)):
             ax.axvline(i - 0.5, color="white", linewidth=2)
         ax.set_xticks(range(len(names)), names)
     ax.grid(False)
     ax.tick_params(axis="x", rotation=60)
+    return fig
+
+
+def draw_presence(ax, grid: np.ndarray, names: list[str], dates: list[str], size: float = 8) -> None:  # noqa: ANN001
+    """Black where an identifier has the date, white where it does not. One line per identifier."""
+    tall = 6
+    image = np.repeat(grid, tall, axis=0)
+    image[::tall] = False  # a thin white line between two identifiers
+    ax.imshow(image, cmap="gray_r", vmin=0, vmax=1, aspect="auto", interpolation="nearest", extent=(0, grid.shape[1], len(names), 0))
+    step = max(int(np.ceil(len(names) / 50)), 1)
+    ax.set_yticks([k + 0.5 for k in range(0, len(names), step)], [n[:18] for n in names[::step]], fontsize=min(size, 260 / max(len(names[::step]), 1) + 2))
+    at = sorted({int(k) for k in np.linspace(0, len(dates) - 1, min(6, len(dates)))})
+    ax.set_xticks([k + 0.5 for k in at], [dates[k] for k in at], fontsize=size)
+    ax.tick_params(length=2)
+
+
+def days_map(df: pd.DataFrame, entity: str, period: str) -> Figure:
+    from .temporal import presence
+
+    grid, names, dates, note = presence(df, entity, period)
+    fig = Figure(figsize=(10, max(2.4, 1.2 + 0.17 * len(names))), layout="constrained")
+    ax = fig.add_subplot()
+    draw_presence(ax, grid, names, dates)
+    ax.set_title(f"Which {entity} has which {period}: black = there, white = missing" + (f"\n{note}" if note else ""), loc="left", fontsize=11)
+    ax.set_ylabel(entity)
+    ax.set_xlabel(period)
     return fig

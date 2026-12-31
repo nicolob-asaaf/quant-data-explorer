@@ -320,10 +320,21 @@ def _weekend(i: Issue, *_: object) -> str:
 
 
 def _coverage(i: Issue, *_: object) -> str:
-    entity, time = map(lit, i.columns[:2])
-    return "\n".join([run(f"there = pd.crosstab(df[{time}], df[{entity}]) > 0", "one row per date, one column per identifier"),
-                      run("print((~there).sum().sort_values(ascending=False).head(20))", "dates that each one lacks"),
-                      option(f"df = df[df[{time}].isin(there.index[there.all(axis=1)])]", "keep only the dates that all have")])
+    e, p = lit(i.meta["entity"]), i.meta["period"]
+    day = f"df[{lit(p)}]" if i.meta["number"] else f"{_stamp(p)}.dt.normalize()"
+    out = [run(f"day = {day}"), run(f"days = day.groupby(df[{e}]).nunique()", "dates that each one has"), run("total = day.nunique()"),
+           run("print(total, 'dates in the table;', (days == total).sum(), 'of', len(days), 'have them all')"),
+           run("short = days.index[days < total]"), run("print(days[short].sort_values())", "only the incomplete ones"),
+           run(f"there = pd.crosstab(day, df[{e}]) > 0", "one row per date, one column for each"),
+           run(f"for k in short: print(k, 'lacks', there.index[~there[k]]{'' if i.meta['number'] else '.astype(str)'}.tolist())")]
+    if i.meta.get("usual"):
+        out += [run(f"rows = df.groupby([df[{e}], day]).size()", "rows of each one on each date"), run(f"print(rows[rows != {i.meta['usual']}])", f"the usual number is {i.meta['usual']}")]
+    if i.count:
+        out += ["# Choose one. Keeping only the complete ones keeps those that survived, which can make results look too good:",
+                option(f"df = df[df[{e}].isin(days.index[days == total])]", "only those with every date"),
+                option(f"df = df[df[{e}].isin(days.index[days >= 0.9 * total])]", "only those with at least 90% of the dates"),
+                option("df = df[day.isin(there.index[there.all(axis=1)])]", "only the dates that all have")]
+    return "\n".join(out)
 
 
 def _leak(i: Issue, df: pd.DataFrame, times: object, entities: object, target: str | None) -> str:

@@ -29,10 +29,12 @@ LOOK        d.overview()                        summary sentences and one row pe
             d.describe()                        statistics of the numeric columns
             d.issues()   d.rows(3)              quality findings, and the rows behind finding 3
             d.time()     d.gaps()  d.coverage() frequency, missing intervals, dates per identifier
+            d.days()                            does every stock have the same days? which ones are missing?
 PLOT        d.plot("close")                     histogram, bar or line, chosen from the columns
             d.plot("date", "close", color="ticker")
             d.charts()                          a suggested set
             d.missing()  d.missing("heatmap")   missingno: matrix, bar, heatmap, dendrogram
+            d.missing("days")                   which stock has which day: black = there, white = missing
             d.correlation()                     static=True on any chart: matplotlib instead of Plotly
 CHECK       d = qde.explore(df, target="y")     0/1 target: possible leaks appear in d.issues()
             d.auc()                             how well each column alone separates it
@@ -329,6 +331,24 @@ class Explorer:
             raise OperationError("No identifier column was recognised. Name it with by=.")
         return temporal.coverage(self._ds.current, time, by)
 
+    def days(self, by: str | None = None, date: str | None = None) -> pd.DataFrame:
+        """How many dates each identifier has and which ones it lacks, the least complete first.
+
+        Works with dates and with day numbers such as date_id.
+        """
+        df = self._ds.current
+        ops._need(df, [c for c in (by, date) if c] or list(df.columns[:1]))
+        times = [date] if date else profiling.find_time_columns(df)
+        found = [(by, date)] if by and date else temporal.find_panels(df, times, [by] if by else profiling.find_entity_columns(df), limit=1)
+        if not found:
+            raise OperationError("No table of identifiers by date was recognised. Name both: d.days(by=\"stock_id\", date=\"date_id\").")
+        panel = found[0]
+        table, total = temporal.days_table(df, *panel)
+        short = int((table["missing"] > 0).sum())
+        self._say(f"{total:,} dates in '{panel[1]}'. " + (f"{short:,} of {len(table):,} '{panel[0]}' values {'lacks' if short == 1 else 'lack'} some of them." if short else
+                                                          f"All {len(table):,} '{panel[0]}' values have them all."))
+        return table
+
     # ---------------------------------------------------------------- plot
     def plot(self, x: str, y: str | None = None, kind: str | None = None, color: str | None = None, where: str | None = None,
              log_x: bool = False, log_y: bool = False, indexed: bool = False, static: bool = False) -> go.Figure | Figure:
@@ -423,7 +443,15 @@ class Explorer:
         return (basic if self._static(static) else plots).correlation(self._ds.current, chosen, method)
 
     def missing(self, view: str = "matrix") -> Figure | None:
-        """missingno chart: matrix, bar, heatmap or dendrogram."""
+        """missingno chart: matrix, bar, heatmap or dendrogram. ``"days"`` maps which identifier has which date."""
+        if view.lower() == "days":
+            from . import basic
+
+            df = self._ds.current
+            found = temporal.find_panels(df, profiling.find_time_columns(df), profiling.find_entity_columns(df), limit=1)
+            if not found:
+                raise OperationError("No table of identifiers by date was recognised. d.days(by=..., date=...) counts the days of any two columns.")
+            return basic.days_map(df, *found[0])
         import matplotlib.pyplot as plt
 
         from . import static

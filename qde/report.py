@@ -73,7 +73,8 @@ def not_checked(df: pd.DataFrame, overview: Overview, issues: list[Issue], targe
     failed = [i for i in issues if i.check == "Check failed"]
     out += [f"This check failed and gave no result: {i.message}" for i in failed]
     if not overview.time_columns:
-        out.append("No date column was recognised: gaps, time order, unit errors and publication dates were not checked. "
+        numbers = next((i.meta["period"] for i in issues if i.meta.get("number")), None)
+        out.append((f"`{numbers}` numbers the dates but does not say which dates they are. " if numbers else "") + "No date column was recognised: gaps, time order, unit errors and publication dates were not checked. "
                    "If there is one under another name, convert it first.")
     if not overview.entity_columns:
         out.append("No repeating identifier was recognised: outliers were judged over the whole column, not within each asset or customer.")

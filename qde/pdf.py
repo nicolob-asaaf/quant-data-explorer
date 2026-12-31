@@ -362,6 +362,83 @@ def missing_pages(data: ReportData) -> list[Page]:
     return pages
 
 
+def matrix_pages(data: ReportData) -> list[Page]:
+    """The table as missingno draws it: one line per row, black = filled, white = missing."""
+    df = _data_rows(data)
+    share = df.isna().mean().to_numpy()
+    if df.empty or not share.any():
+        return []
+    keep = np.sort(np.argsort(-share, kind="stable")[:40])
+    step = np.unique(np.linspace(0, len(df) - 1, min(len(df), 2_000)).astype(int))
+    filled = df.iloc[step, keep].notna().to_numpy()
+    names = [str(df.columns[k]) for k in keep]
+    page = Page(PORTRAIT, title="Where the values are missing")
+    y = page.top - 8
+    intro = "One line per row of the table, in its own order. Black = there is a value, white = missing."
+    if len(step) < len(df):
+        intro += f" {len(step):,} of {len(df):,} rows are drawn, evenly spread."
+    if len(keep) < df.shape[1]:
+        intro += f" The {len(keep)} of {df.shape[1]:,} columns with most missing values."
+    for line in wrap(intro, PORTRAIT[0] - 2 * MARGIN, 8):
+        page.add(MARGIN, y, line, 8, grey=SOFT)
+        y -= 8 * LINE
+
+    def draw(fig: Figure) -> None:
+        ax = fig.add_axes((*_share(MARGIN + 40, page.bottom + 20), *_share(PORTRAIT[0] - 2 * MARGIN - 70, y - page.bottom - 130)))
+        wide = np.repeat(filled, 8, axis=1)
+        wide[:, ::8] = False  # a thin white line between two columns
+        ax.imshow(wide, cmap="gray_r", vmin=0, vmax=1, aspect="auto", interpolation="nearest", extent=(0, len(names), len(df), 0))
+        ax.xaxis.tick_top()
+        ax.set_xticks(np.arange(len(names)) + 0.5, [_short(n, 125, 6.5) for n in names], rotation=45, ha="left", fontsize=6.5)
+        ax.set_yticks([0, len(df)], ["1", f"{len(df):,}"], fontsize=7)
+        ax.tick_params(length=0)
+        ax.set_ylabel("row", fontsize=7)
+
+    page.draw = draw
+    return [page]
+
+
+# ------------------------------------------------------------------------------ dates per identifier
+def day_pages(data: ReportData) -> list[Page]:
+    """A map of which identifier has which date, and the list of what is missing."""
+    from .basic import draw_presence
+    from .temporal import presence
+
+    df, pages = _data_rows(data), []
+    for n, issue in enumerate(data.issues):
+        if issue.check != "Missing dates by identifier" or "entity" not in issue.meta:
+            continue
+        entity, period = issue.meta["entity"], issue.meta["period"]
+        grid, names, dates, note = presence(df, entity, period)
+        page = Page(PORTRAIT, title=f"Does every {_short(entity, 110, 13)} have the same dates?")
+        y = page.top - 8
+        for line in wrap(f"[{n}] {issue.message}", PORTRAIT[0] - 2 * MARGIN, 9):
+            page.add(MARGIN, y, line, 9)
+            y -= 9 * LINE
+        for line in wrap(f"Black = it has the date, white = it does not. {note}", PORTRAIT[0] - 2 * MARGIN, 8):
+            page.add(MARGIN, y - 2, line, 8, grey=SOFT)
+            y -= 8 * LINE
+        height = min(y - page.bottom - 40, 40 + 11.5 * len(names))
+        floor = y - 14 - height
+
+        def draw(fig: Figure, grid: np.ndarray = grid, names: list[str] = names, dates: list[str] = dates, floor: float = floor, height: float = height,
+                 labels: tuple = (entity, period)) -> None:
+            ax = fig.add_axes((*_share(MARGIN + 75, floor), *_share(PORTRAIT[0] - 2 * MARGIN - 90, height)))
+            draw_presence(ax, grid, names, dates, 7)
+            ax.set_ylabel(str(labels[0]), fontsize=7)
+            ax.set_xlabel(str(labels[1]), fontsize=7)
+
+        page.draw = draw
+        pages.append(page)
+        if issue.count:
+            short = issue.details.head(MAX_NAMES)
+            rows = [[str(r[entity]), f"{r['days']:,}", f"{r['missing']:,}", str(r["missing days"])] for r in short.to_dict("records")]
+            if len(issue.details) > len(short):
+                rows.append([f"and {len(issue.details) - len(short):,} more: d.days()", "", "", ""])
+            pages += layout_table([str(entity), "Dates", "Missing", "Which ones it lacks"], [3, 1.2, 1.2, 8], rows, 8, PORTRAIT, "Missing dates in full")
+    return pages
+
+
 # ------------------------------------------------------------------------------ one small plot per flagged column
 def flagged_columns(data: ReportData) -> list[tuple[object, list[int]]]:
     """(column, numbers of its findings), the most urgent first."""
@@ -661,7 +738,7 @@ def write(data: ReportData | None, path: str | Path) -> Path:
 
 
 def _pages_to(buffer: io.BytesIO, data: ReportData) -> None:
-    pages = [first_page(data), *layout_findings(data), *missing_pages(data), *plot_pages(data), *last_pages(data), *code_pages(data)]
+    pages = [first_page(data), *layout_findings(data), *day_pages(data), *missing_pages(data), *matrix_pages(data), *plot_pages(data), *last_pages(data), *code_pages(data)]
     with PdfPages(buffer, metadata={"Title": f"Data report: {data.name}"}) as pdf:
         for n, page in enumerate(pages, start=1):
             pdf.savefig(_draw(page, n, len(pages), data.name))

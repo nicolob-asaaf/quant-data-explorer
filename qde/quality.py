@@ -65,7 +65,7 @@ WHY = {
     "Chronological order": "Differences, lags and forward fills are wrong in unsorted data.",
     "Missing time intervals": "A return across a gap covers several periods.",
     "Unexpected weekend rows": "They may belong to another day.",
-    "Missing dates by identifier": "Series of different length do not line up when compared.",
+    "Missing dates by identifier": "Series of different length do not line up when compared, and an average over all of them changes when one enters or leaves.",
     "Many columns": "Problems in the other columns may have been missed.",
     "Check failed": "This kind of problem was not looked for.",
 }
@@ -945,24 +945,46 @@ def check_time_axis(ctx: Context) -> list[Issue]:
         issues.append(Issue("Unexpected weekend rows", REVIEW, [col], r.weekend_rows,
                             "Weekday data with a few Saturday or Sunday rows.",
                             "Often a wrong date or a time-zone shift.", _ex(ts[ts.dt.day_of_week >= 5].head(3)), _pos(ts.dt.day_of_week >= 5)))
-    if entity:
-        cover = temporal.coverage(ctx.df, col, entity)
-        holes = cover[(cover["missing"] > 0) & (cover["coverage %"] < 99.9)]
-        shared_calendar = len(cover) and cover["coverage %"].median() >= 50  # tick data has no common timestamps
-        if len(holes) and shared_calendar and not r.frequency.startswith("irregular"):
-            issues.append(Issue("Missing dates by identifier", REVIEW, [entity, col], int(holes["missing"].sum()),
-                                f"{len(holes):,} of {len(cover):,} `{entity}` values lack timestamps that others have.",
-                                "Check for halts, delistings or lost rows before comparing series.",
-                                ", ".join(f"{e}: {m}" for e, m in zip(holes[entity].head(5), holes['missing'].head(5))),
-                                details=holes))
     return issues
+
+
+def check_days(ctx: Context) -> list[Issue]:
+    """Does every identifier have the same dates? Works with dates and with day numbers such as date_id."""
+    return [_days_of(ctx, *panel) for panel in temporal.find_panels(ctx.df, ctx.times, ctx.entities)]
+
+
+def _days_of(ctx: Context, entity: str, period: str) -> Issue:
+    table, total = temporal.days_table(ctx.df, entity, period)
+    meta: dict = {"entity": entity, "period": period, "number": period not in ctx.times}
+    more = ""
+    usual, fewer, pairs = temporal.rows_per_day(ctx.df, entity, period)
+    if usual > 1:
+        meta["usual"] = usual
+        more = f" Each has {usual:,} rows per date" + (f", but {fewer:,} of {pairs:,} have fewer." if fewer else ".")
+    if skipped := temporal.skipped_numbers(ctx.df, period):
+        more += f" Nobody has {len(skipped):,} of the numbers in `{period}`: {', '.join(map(str, skipped[:5]))}{' …' if len(skipped) > 5 else ''}."
+    short = table[table["missing"] > 0]
+    if short.empty:
+        return Issue("Missing dates by identifier", REVIEW if usual > 1 and fewer or skipped else INFO, [entity, period], 0,
+                     f"All {len(table):,} `{entity}` values have the same {total:,} dates in `{period}`.{more}",
+                     "Look at the incomplete dates before computing lags or averages." if usual > 1 and fewer or skipped else
+                     "Nothing to do. The code shows how to check it.", f"{total:,} dates each", details=table, meta=meta,
+                     title="Same dates for every identifier")
+    late, early, gaps = (int((short[c] > 0).sum()) for c in ("days before its first", "days after its last", "gaps in between"))
+    how = ", ".join(f"{n:,} {one if n == 1 else many}" for n, one, many in (
+        (late, "starts late", "start late"), (early, "ends early", "end early"), (gaps, "has gaps in between", "have gaps in between")) if n)
+    return Issue("Missing dates by identifier", REVIEW, [entity, period], int(short["missing"].sum()),
+                 f"{len(short):,} of {len(table):,} `{entity}` values {'does' if len(short) == 1 else 'do'} not have all {total:,} dates in `{period}`: {how}.{more}",
+                 "Find out why: listed later, delisted, halted, or lost rows? Then keep them all, keep only the complete ones, or keep only "
+                 "the dates that all have.",
+                 "; ".join(f"{e}: lacks {n}" for e, n in zip(short[entity].head(5), short["missing"].head(5))), details=short.reset_index(drop=True), meta=meta)
 
 
 CHECKS: list[Callable[[Context], list[Issue]]] = [
     check_missing, check_placeholders, check_saved_index, check_duplicate_rows, check_hidden_copies,
     check_duplicate_ids, check_row_groups, check_unit_errors, check_publication, check_types, check_dates,
     check_impossible, check_outliers, check_categories, check_formatting, check_constant, check_duplicate_columns,
-    check_time_axis,
+    check_time_axis, check_days,
 ]
 
 
