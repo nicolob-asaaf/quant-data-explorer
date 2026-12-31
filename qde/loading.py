@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 
 TEXT_SUFFIXES = {".csv", ".tsv", ".txt", ".dat", ".data", ".psv", ""}
-EXCEL_SUFFIXES = {".xlsx", ".xlsm"}
+EXCEL_SUFFIXES = {".xlsx", ".xlsm", ".xls"}
 PARQUET_SUFFIXES = {".parquet", ".pq"}
 FEATHER_SUFFIXES = {".feather", ".arrow"}
 JSON_SUFFIXES = {".json", ".jsonl", ".ndjson"}
@@ -369,9 +369,9 @@ def _excel_header(raw_sheet: pd.DataFrame) -> int | list[int]:
     return start
 
 
-def _read_excel(raw: bytes, header_row: int | str | None) -> list[tuple[str, pd.DataFrame, list[str], str]]:
+def _read_excel(raw: bytes, header_row: int | str | None, engine: str = "openpyxl") -> list[tuple[str, pd.DataFrame, list[str], str]]:
     out = []
-    with pd.ExcelFile(io.BytesIO(raw), engine="openpyxl") as book:
+    with pd.ExcelFile(io.BytesIO(raw), engine=engine) as book:
         for sheet in book.sheet_names:
             notes: list[str] = []
             header: int | list[int] | None = header_row  # type: ignore[assignment]
@@ -415,8 +415,6 @@ def load_file(
     suffix = Path(name).suffix.lower()
     if suffix in (".pkl", ".pickle"):
         raise LoadError("Opening a pickle can run hidden code. If you trust the file, use qde.explore(pd.read_pickle(path)).")
-    if suffix == ".xls":
-        raise LoadError("Old .xls files are not supported. Save it as .xlsx first.")
     raw = _read_bytes(source)
     packed = suffix in PACKED_SUFFIXES
     if packed:
@@ -428,7 +426,7 @@ def load_file(
     code: list[str] = []
     try:
         if suffix in EXCEL_SUFFIXES:
-            sheets = _read_excel(raw, header_row)
+            sheets = _read_excel(raw, header_row, "xlrd" if suffix == ".xls" else "openpyxl")
             tables = []
             for sheet, df, n, line in sheets:
                 code = [line]
@@ -450,7 +448,7 @@ def load_file(
     except LoadError:
         raise
     except ImportError as exc:
-        library = "openpyxl" if suffix in EXCEL_SUFFIXES else "pyarrow"
+        library = "xlrd" if suffix == ".xls" else "openpyxl" if suffix in EXCEL_SUFFIXES else "pyarrow"
         raise LoadError(f"Reading {suffix} needs the {library} library. Run: pip install {library}. Without internet, save the file as CSV "
                         "on a computer that can open it.") from exc
     except Exception as exc:  # third-party readers raise many different types

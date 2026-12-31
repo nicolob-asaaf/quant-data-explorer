@@ -12,7 +12,7 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from .parsing import as_datetime, holds_lists, is_period_number, is_text, numeric_date_kind, safe_nunique
+from .parsing import as_datetime, holds_lists, is_period_number, is_text, name_tokens, numeric_date_kind, safe_nunique
 
 DAY = pd.Timedelta(days=1)
 
@@ -125,15 +125,17 @@ def _find_gaps(stamps: pd.DatetimeIndex, frequency: str, step: pd.Timedelta | No
         days = stamps.normalize().unique()
         full = pd.date_range(days[0], days[-1], freq="D" if frequency == "calendar daily" else "B")
         absent = full.difference(days)
+        present = set(days.dayofweek)
         if len(absent):
             block = np.cumsum(np.r_[True, np.diff(full.get_indexer(absent)) != 1])
             for _, run in pd.Series(absent).groupby(block):
-                hints = [holiday_hint(d) for d in run] if frequency == "business daily" else [""]
+                hints = [holiday_hint(d) for d in run] if frequency == "business daily" else [
+                    f"no {d.day_name()} in the data" if len(days) >= 20 and d.dayofweek not in present else "" for d in run]
                 explained = all(hints)
                 reason = ", ".join(dict.fromkeys(h for h in hints if h))
                 rows.append((days[days < run.iloc[0]][-1], days[days > run.iloc[-1]][0], len(run),
                              "expected" if explained else "unexplained",
-                             f"probable holiday: {reason}" if explained else (f"partly {reason}" if reason else "")))
+                             (reason if reason.startswith("no ") else f"probable holiday: {reason}") if explained else (f"partly {reason}" if reason else "")))
     else:
         diffs = stamps[1:] - stamps[:-1]
         where = np.flatnonzero(diffs > step * 1.5)
@@ -270,7 +272,7 @@ def find_panels(df: pd.DataFrame, times: list[str], entities: list[str], limit: 
         repeats = moment.duplicated(keep=False).mean() > 0.5  # with one row per moment there is a single series
         for c in df.columns if repeats else []:
             s = df[c]
-            if c == period or c in times or not (is_text(s) or isinstance(s.dtype, pd.CategoricalDtype) or pd.api.types.is_integer_dtype(s)) or holds_lists(s):
+            if c == period or c in times or is_period_number(s, c) or name_tokens(c) & {"time", "hour", "minute", "second", "seconds"} or not (is_text(s) or isinstance(s.dtype, pd.CategoricalDtype) or pd.api.types.is_integer_dtype(s)) or holds_lists(s):
                 continue
             if 2 <= safe_nunique(s) <= n / 10 and pd.DataFrame({"c": s.to_numpy(), "m": moment.to_numpy()}).duplicated().mean() < 0.01:
                 others.append(c)
@@ -297,37 +299,43 @@ def date_name(value: object) -> str:
     return str(int(value)) if isinstance(value, (float, np.floating)) else str(value)
 
 
-def presence(df: pd.DataFrame, entity: str, period: str, rows: int = 50, columns: int = 480) -> tuple[np.ndarray, list[str], list[str], str]:
-    """Which identifier has which date, for a map: (grid, identifiers, dates, note on what is left out).
-
-    With more dates than ``columns`` several share one, which counts as missing when any of them is.
-    """
+def presence(df: pd.DataFrame, entity: str, period: str, rows: int = 40) -> tuple[np.ndarray, pd.DataFrame, list[str]]:
+    """Which identifier has which date: (grid, table of the identifiers shown, dates). The least complete come first."""
     table, total = days_table(df, entity, period)
-    note = f"The {rows} of {len(table):,} with most dates missing." if len(table) > rows else ""
-    shown = table[entity].head(rows)
+    shown = table.head(rows)
     pairs = _pairs(df, entity, _days(df, period))
     codes, calendar = pd.factorize(pairs["t"], sort=True)
     grid = np.zeros((len(shown), total), dtype=bool)
-    at = pd.Series(np.arange(len(shown)), index=pd.Index(shown.to_numpy()))
+    at = pd.Series(np.arange(len(shown)), index=pd.Index(shown[entity].to_numpy()))
     where = pairs["e"].map(at).to_numpy(dtype="float64", na_value=np.nan)
     ok = np.isfinite(where)
     grid[where[ok].astype(int), codes[ok]] = True
-    if total > columns:
-        size = int(np.ceil(total / columns))
-        starts = np.arange(0, total, size)
-        grid = np.logical_and.reduceat(grid, starts, axis=1)
-        calendar = calendar[starts]
-        note += f"{' ' if note else ''}Each column covers {size} dates and is white if any of them is missing."
-    return grid, [str(e) for e in shown], [date_name(c) for c in pd.Index(calendar)], note
+    return grid, shown, [date_name(c) for c in pd.Index(calendar)]
 
 
-def rows_per_day(df: pd.DataFrame, entity: str, period: str) -> tuple[int, int, int]:
-    """(usual number of rows of one identifier on one date, pairs with fewer, all pairs); usual is 0 when there is no fixed number."""
-    sizes = pd.DataFrame({"e": df[entity].to_numpy(), "t": _days(df, period).to_numpy()}).groupby(["e", "t"], observed=True).size()
+def panel_sizes(df: pd.DataFrame, entity: str, period: str) -> pd.Series:
+    """Rows of each identifier on each date."""
+    return pd.DataFrame({"e": df[entity].to_numpy(), "t": _days(df, period).to_numpy()}).groupby(["e", "t"], observed=True).size()
+
+
+def rows_per_day(df: pd.DataFrame, entity: str, period: str) -> tuple[int, int, int, list]:
+    """(usual number of rows of one identifier on one date, pairs with fewer, all pairs, dates with fewer); usual is 0 when nothing is usual."""
+    sizes = panel_sizes(df, entity, period)
     if sizes.empty:
-        return 0, 0, 0
+        return 0, 0, 0, []
     usual = int(sizes.mode().iloc[0])
-    return (usual if (sizes == usual).mean() >= 0.8 else 0), int((sizes < usual).sum()), len(sizes)
+    fewer = sizes[sizes < usual]
+    return (usual if (sizes == usual).mean() >= 0.8 else 0), len(fewer), len(sizes), fewer.index.get_level_values(1).unique().tolist()
+
+
+def clock_change(moment: pd.Timestamp, season: str) -> bool:
+    """Is this the Sunday on which European or North American clocks change?"""
+    t = pd.Timestamp(moment)
+    if t.dayofweek != 6 or t.hour > 3:
+        return False
+    if season == "spring":
+        return t.month == 3 and (t.day > 24 or 8 <= t.day <= 14)
+    return t.month == 10 and t.day > 24 or t.month == 11 and t.day <= 7
 
 
 def skipped_numbers(df: pd.DataFrame, period: str) -> list[int]:

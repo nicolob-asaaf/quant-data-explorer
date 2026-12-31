@@ -37,7 +37,7 @@ d.leaks("target", time="date")    # features to check before modelling
 
 d = qde.explore(df, target="y")   # with a 0/1 target, columns that separate it almost alone become findings
 d.days()                          # does every stock (store, sensor) have the same dates? which ones are missing?
-d.missing("days")                 # the same as a map: black = there, white = missing
+d.missing("days")                 # the same as a chart for a slide, with its code
 d.auc()                           # how well each column alone separates it (0.5 is chance)
 d.missing()                       # missingno
 d.script("steps.py", plain=True)  # the same steps in plain pandas
@@ -151,6 +151,9 @@ Every finding has one, and `d.issues()` is sorted by it.
 Nothing is removed or replaced because of a priority. Rows that are not data are left out of the other checks but stay in the table until you drop them.
 
 ## What it does not detect
+
+- Codes that only the data dictionary explains, such as an undocumented category 0, 5 or 6.
+- Whether a value was really known at the time. *Possible look-ahead* and *Possible leak* are questions, not proof.
 
 - Copies that differ slightly, such as an amount changed by 0.01.
 - A price that stays the same for weeks because the feed stopped.

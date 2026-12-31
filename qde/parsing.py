@@ -29,7 +29,7 @@ ID_TOKENS = {"id", "ids", "uuid", "guid", "key", "isin", "cusip", "sedol", "figi
 ENTITY_TOKENS = {
     "ticker", "symbol", "sym", "isin", "cusip", "sedol", "figi", "ric", "instrument", "asset",
     "security", "stock", "contract", "pair", "entity", "sensor", "device", "station", "store",
-    "account", "customer", "client", "user", "product", "sku", "country", "city", "region", "name",
+    "account", "customer", "client", "user", "product", "sku", "country", "city", "region", "zone", "node", "hub", "name",
 }
 TIME_TOKENS = {
     "date", "datetime", "time", "timestamp", "ts", "day", "dt", "asof", "expiry", "maturity", "month",
@@ -405,7 +405,7 @@ def is_period_number(s: pd.Series, name: object) -> bool:
     tokens = name_tokens(name)
     if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s) or tokens & {"of", "since", "until", "to", "per", "in"}:
         return False
-    named = "date" in tokens or tokens & PERIOD_TOKENS and (len(tokens) == 1 or tokens & {"id", "idx", "index", "no", "nr", "num", "number"})
+    named = "date" in tokens or tokens & PERIOD_TOKENS and (len(tokens) == 1 or tokens & {"id", "idx", "index", "no", "nr", "num", "number", "settlement", "trading", "delivery"})
     if not named or safe_nunique(s) < (5 if tokens & {"year", "quarter", "season", "round", "wave", "period"} else 10):
         return False
     v = s.dropna()

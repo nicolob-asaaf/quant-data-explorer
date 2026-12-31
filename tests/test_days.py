@@ -129,19 +129,43 @@ def test_the_report_shows_the_days(tmp_path):
     text = d.report()
     assert "Missing dates by identifier" in text and "3 of them lack some of the 40 dates" in " ".join(text.split()) and "Each row is identified by" in text
     drawn = [t for page in pdf.day_pages(text._data) for t in (page.title, *page.texts)]
-    assert "Does every stock_id have the same dates?" in drawn and "5, 6, 20" in drawn
+    assert "3 of 6 stock_id values lack dates" in drawn and any("5, 6, 20" in t for t in drawn)
     assert text.to_pdf(tmp_path / "r.pdf").stat().st_size > 5_000
     assert d.missing("days") is not None
     with pytest.raises(qde.OperationError):
         qde.explore(pd.DataFrame({"x": [1, 2, 3]}), quiet=True).missing("days")
 
 
-def test_the_map_never_hides_a_single_missing_day():
-    from qde.temporal import presence
+def test_the_chart_never_hides_a_single_missing_day():
+    from qde.basic import GONE, days_map
 
-    df = panel(stocks=3, days=2_000, per_day=1, lack={1: [1234]})
-    grid, names, _, note = presence(df, "stock_id", "date_id")
-    assert grid.shape[1] <= 480 and (~grid).sum() == 1 and names[0] == "1" and "any of them" in note
+    fig = days_map(panel(stocks=3, days=2_000, per_day=1, lack={1: [1234]}), "stock_id", "date_id")
+    from matplotlib.colors import to_hex
+
+    marks = [p for p in fig.axes[0].patches if to_hex(p.get_facecolor()) == GONE]
+    assert len(marks) == 1 and marks[0].get_x() == 1234 and marks[0].get_width() >= 8
+
+
+@pytest.mark.parametrize("dates", [False, True])
+def test_the_chart_comes_with_code_that_draws_it(dates, tmp_path, monkeypatch, capsys):
+    import matplotlib
+
+    from qde import pdf
+
+    matplotlib.use("Agg")
+    monkeypatch.chdir(tmp_path)
+    df = panel(lack=LACK, dates=dates)
+    d = qde.explore(df)
+    drawn = [i.text for page in pdf.day_pages(d.report()._data) for i in page.items if i.mono]
+    capsys.readouterr()
+    d.missing("days")
+    shown = capsys.readouterr().out
+    code = "\n".join(drawn)
+    assert "3 of 6 stock_id values lack dates" in " ".join(t for p in pdf.day_pages(d.report()._data) for t in p.texts)
+    assert drawn[-1] in shown and max(map(len, drawn)) <= 125
+    scope = {"df": df.copy()}
+    exec(code, scope)
+    assert (tmp_path / "missing_dates.png").stat().st_size > 10_000 and scope["lacks"].tolist() == [10, 5, 3, 0, 0, 0]
 
 
 def test_the_missing_plot_is_black_and_white():

@@ -9,6 +9,7 @@ Values from the data only ever appear as quoted literals.
 from __future__ import annotations
 
 import re
+import textwrap
 
 import numpy as np
 import pandas as pd
@@ -27,7 +28,7 @@ import pandas as pd"""
 
 #: Order in a script: rows that are not data first, whole rows and columns last, because other lines still name them.
 STAGE = {"Summary rows": 0, "Blank rows": 0, "Placeholder for missing": 1, "Invalid data type": 2, "Inconsistent date formats": 2,
-         "Ambiguous dates": 2, "Mixed time zones": 2, "Inconsistent formatting": 3, "Unexpected categories": 3, "Unit errors": 4,
+         "Ambiguous dates": 2, "Mixed time zones": 2, "Inconsistent formatting": 3, "Unexpected categories": 3, "Unit errors": 4, "Date and time apart": 3,
          "Impossible values": 4, "Duplicate rows": 6, "Copies hidden by an identifier": 6, "Duplicate identifiers": 6,
          "Empty columns": 7, "Duplicated columns": 7, "Potentially duplicated columns": 7, "Constant columns": 7, "Saved row numbers": 7}
 
@@ -150,6 +151,12 @@ def _missing(i: Issue, df: pd.DataFrame, times: list[str], entities: list[str], 
     if number is not None and times and entities and entities[0] != number:
         out.append(option(f"df[{lit(number)}] = df.sort_values({lit(times[0])}).groupby({lit(entities[0])})[{lit(number)}].ffill()",
                           f"last known value of the same {lit(entities[0])}"))
+    reasons = i.meta.get("reasons", {})
+    for c, (words, where) in reasons.items():
+        rule = f"# {lit(c)} is missing exactly when {' '.join(words.replace('`', '').split())}: that is a rule, not lost data. Do not fill it with an average."
+        out.insert(2, "\n".join(textwrap.wrap(rule, LINE, subsequent_indent="# ", break_long_words=False, break_on_hyphens=False)))
+        out.append(option(f"df[{lit('has_' + str(c))}] = (~({where})).astype(int)", "tells a model whether it can exist"))
+    mostly = [c for c in mostly if c not in reasons]
     if mostly:
         out.append(option(f"df = df.drop(columns={_names(mostly)})", "more than half missing"))
     return "\n".join(out)
@@ -337,6 +344,54 @@ def _coverage(i: Issue, *_: object) -> str:
     return "\n".join(out)
 
 
+def days_chart(entity: str, period: str, number: bool) -> str:
+    """Matplotlib code for the chart of missing dates, to reuse in a presentation."""
+    e, p = lit(entity), lit(period)
+    day = f"df[{p}]" if number else f"{_stamp(period)}.dt.normalize()"
+    lines = [
+        "import matplotlib.pyplot as plt", "import numpy as np", "import pandas as pd", "",
+        run(f"day = {day}"), run(f"there = pd.crosstab(df[{e}], day) > 0", "one row for each, one column per date"),
+        "lacks = (~there).sum(axis=1).sort_values(ascending=False, kind='stable')",
+        run("there, lacks = there.loc[lacks.index].head(40), lacks.head(40)", "the least complete first"), "n, total = there.shape",
+        "y, x = np.nonzero(~there.to_numpy())",
+        "fig, ax = plt.subplots(figsize=(11, 1.9 + 0.26 * n), layout='constrained')",
+        run("ax.barh(range(n), total, height=0.62, color='#dbe2eb')", "the calm bars"),
+        run("ax.barh(y, max(1, total / 250), left=x, height=0.62, color='#c8364b')", "the missing dates"),
+        "ax.set_yticks(range(n), there.index.astype(str))",
+        "ink = ['#c8364b' if k else '#66717f' for k in lacks]",
+        "for k in range(n): ax.text(total * 1.015, k, f'{total - lacks.iloc[k]} of {total}', va='center', fontsize=9, color=ink[k])",
+        "at = np.arange(0, total, max(total // 6, 1))",
+        "ax.set_xticks(at + 0.5, [str(there.columns[k])[:10] for k in at], color='#66717f')",
+        f"ax.set(xlim=(0, total), ylim=(n - 0.4, -0.6), xlabel={p})",
+        "ax.tick_params(length=0, pad=6)", "ax.spines[:].set_visible(False)",
+        f"count = df[{e}].nunique()",
+        run("title = f'{(lacks > 0).sum()} of {count} ' + " + lit(str(entity) + " values lack dates"), "write your own conclusion here"),
+        "ax.set_title(title, loc='left', fontsize=16, fontweight='bold', color='#1f2a37', pad=30)",
+        "ax.text(0, 1, 'Red = missing', transform=ax.transAxes, fontsize=10.5, color='#66717f', va='bottom')",
+        run("fig.savefig('missing_dates.png', dpi=300)", "for the slide"),
+    ]
+    return "\n".join(lines)
+
+
+def _split_time(i: Issue, df: pd.DataFrame, *_: object) -> str:
+    d, t = i.columns
+    call = plain.to_datetime_call(df[d]) if is_text(df[d]) else ""
+    first = [run(call)] if call and "\n" not in call and ".str" not in call else [run(f"df[{lit(d)}] = {_stamp(d)}")]
+    clock = f"df[{lit(t)}].astype('string').str.strip()" + ("" if i.meta["seconds"] else " + ':00'")
+    return "\n".join([*first, run(f"df['datetime'] = df[{lit(d)}] + pd.to_timedelta({clock})"), run("print(df['datetime'].describe())")])
+
+
+def _look_ahead(i: Issue, *_: object) -> str:
+    c, p, e = lit(i.columns[0]), i.meta["period"], i.meta["entity"]
+    day = f"df[{lit(p)}]" if i.meta["number"] else f"{_stamp(p)}.dt.normalize()"
+    out = [run(f"day = {day}"), run(f"who = df[{lit(e)}]" if e else "who = pd.Series(0, index=df.index)"),
+           run(f"daily = df.groupby([who, day])[{c}].first()", "its one value per day"), run("print(daily.head())"),
+           option(f"df = df.drop(columns=[{c}])", "if it is only known at the end of the day"),
+           option("before = daily.groupby(level=0).shift(1)", "or use the value of the day before"),
+           option(f"df[{lit('prev_' + str(i.columns[0]))}] = before.reindex(pd.MultiIndex.from_arrays([who, day])).to_numpy()")]
+    return "\n".join(out)
+
+
 def _leak(i: Issue, df: pd.DataFrame, times: object, entities: object, target: str | None) -> str:
     c, t = lit(i.columns[0]), lit(target)
     return "\n".join([run(f"print(df.groupby({t})[{c}].describe())"),
@@ -357,6 +412,7 @@ _WRITERS = {
     "Potentially duplicated columns": lambda i, *_: _drop(i.columns[1:2], f"follows from {lit(i.columns[0])}", False),
     "Chronological order": _order, "Missing time intervals": _gaps, "Unexpected weekend rows": _weekend,
     "Missing dates by identifier": _coverage, "Possible leak": _leak,
+    "Date and time apart": _split_time, "Possible look-ahead": _look_ahead,
 }
 
 

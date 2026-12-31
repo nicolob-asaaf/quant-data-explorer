@@ -224,27 +224,60 @@ def missing(df: pd.DataFrame, view: str, max_rows: int = 300, max_columns: int =
     return fig
 
 
-def draw_presence(ax, grid: np.ndarray, names: list[str], dates: list[str], size: float = 8) -> None:  # noqa: ANN001
-    """Black where an identifier has the date, white where it does not. One line per identifier."""
-    tall = 6
-    image = np.repeat(grid, tall, axis=0)
-    image[::tall] = False  # a thin white line between two identifiers
-    ax.imshow(image, cmap="gray_r", vmin=0, vmax=1, aspect="auto", interpolation="nearest", extent=(0, grid.shape[1], len(names), 0))
-    step = max(int(np.ceil(len(names) / 50)), 1)
-    ax.set_yticks([k + 0.5 for k in range(0, len(names), step)], [n[:18] for n in names[::step]], fontsize=min(size, 260 / max(len(names[::step]), 1) + 2))
-    at = sorted({int(k) for k in np.linspace(0, len(dates) - 1, min(6, len(dates)))})
-    ax.set_xticks([k + 0.5 for k in at], [dates[k] for k in at], fontsize=size)
-    ax.tick_params(length=2)
+THERE, GONE, QUIET, DARK = "#dbe2eb", "#c8364b", "#66717f", "#1f2a37"  # the accent is much darker than the bars, so it also prints in grey
+
+
+def days_headline(entity: str, short: int, count: int, total: int) -> str:
+    if not short:
+        return f"All {count:,} {entity} values have the same {total:,} dates"
+    return f"{short:,} of {count:,} {entity} values {'lacks' if short == 1 else 'lack'} dates"
+
+
+def draw_days(ax, grid: np.ndarray, names: list[str], lacks: list[str], dates: list[str], size: float = 9) -> None:  # noqa: ANN001
+    """One calm bar per identifier; only the missing dates have a colour."""
+    n, total = grid.shape
+    ax.barh(range(n), total, height=0.62, color=THERE)
+    y, left, wide = [], [], []
+    for k, row in enumerate(grid):
+        edges = np.flatnonzero(np.diff(np.r_[True, row, True].astype(int)))
+        for a, b in zip(edges[::2], edges[1::2]):
+            y.append(k)
+            left.append(a)
+            wide.append(max(b - a, total / 250))  # a single day stays visible among thousands
+    ax.barh(y, wide, left=left, height=0.62, color=GONE)
+    ax.set_yticks(range(n), [s[:18] for s in names], fontsize=size)
+    for k, (label, text) in enumerate(zip(ax.get_yticklabels(), lacks, strict=True)):
+        have = int(grid[k].sum())
+        label.set_color(DARK if text else QUIET)
+        label.set_fontweight("bold" if text else "normal")
+        ax.text(total * 1.015, k, f"{have:,} of {total:,}", va="center", fontsize=size, color=GONE if text else QUIET, fontweight="bold" if text else "normal")
+    at = range(0, total, max(total // 6, 1))
+    ax.set_xticks([k + 0.5 for k in at], [dates[k] for k in at], fontsize=size, color=QUIET)
+    ax.set_xlim(0, total)
+    ax.set_ylim(n - 0.4, -0.6)
+    ax.tick_params(length=0, pad=6)
+    ax.spines[:].set_visible(False)
 
 
 def days_map(df: pd.DataFrame, entity: str, period: str) -> Figure:
-    from .temporal import presence
+    """The chart for a slide: a headline, one bar per identifier, and what is missing in colour."""
+    from .temporal import days_table, presence
 
-    grid, names, dates, note = presence(df, entity, period)
-    fig = Figure(figsize=(10, max(2.4, 1.2 + 0.17 * len(names))), layout="constrained")
+    grid, shown, dates = presence(df, entity, period)
+    table, total = days_table(df, entity, period)
+    short = int((table["missing"] > 0).sum())
+    fig = Figure(figsize=(11, 1.9 + 0.26 * len(shown)), layout="constrained", facecolor="white")
     ax = fig.add_subplot()
-    draw_presence(ax, grid, names, dates)
-    ax.set_title(f"Which {entity} has which {period}: black = there, white = missing" + (f"\n{note}" if note else ""), loc="left", fontsize=11)
-    ax.set_ylabel(entity)
-    ax.set_xlabel(period)
+    draw_days(ax, grid, shown[entity].astype(str).tolist(), shown["missing days"].tolist(), dates)
+    ax.set_xlabel(period, fontsize=9, color=QUIET, labelpad=8)
+    ax.set_title(days_headline(entity, short, len(table), total), loc="left", fontsize=16, fontweight="bold", color=DARK, pad=30)
+    ax.text(0, 1.0, days_subtitle(shown, entity, len(table)), transform=ax.transAxes, fontsize=10.5, color=QUIET, va="bottom")
     return fig
+
+
+def days_subtitle(shown: pd.DataFrame, entity: str, count: int) -> str:
+    worst = shown[shown["missing"] > 0].head(3)
+    text = "; ".join(f"{e} lacks {m if len(m) <= 40 else f'{n:,} dates'}" for e, m, n in zip(worst[entity], worst["missing days"], worst["missing"]))
+    more = int((shown["missing"] > 0).sum()) - len(worst)
+    out = f"Red = missing. {text}{f' and {more} more' if more > 0 else ''}" if text else "No date is missing"
+    return out + (f". The {len(shown)} least complete are shown" if count > len(shown) else "")

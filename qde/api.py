@@ -34,7 +34,7 @@ PLOT        d.plot("close")                     histogram, bar or line, chosen f
             d.plot("date", "close", color="ticker")
             d.charts()                          a suggested set
             d.missing()  d.missing("heatmap")   missingno: matrix, bar, heatmap, dendrogram
-            d.missing("days")                   which stock has which day: black = there, white = missing
+            d.missing("days")                   which stock lacks which day, ready for a slide, with its code
             d.correlation()                     static=True on any chart: matplotlib instead of Plotly
 CHECK       d = qde.explore(df, target="y")     0/1 target: possible leaks appear in d.issues()
             d.auc()                             how well each column alone separates it
@@ -451,6 +451,9 @@ class Explorer:
             found = temporal.find_panels(df, profiling.find_time_columns(df), profiling.find_entity_columns(df), limit=1)
             if not found:
                 raise OperationError("No table of identifiers by date was recognised. d.days(by=..., date=...) counts the days of any two columns.")
+            from .fixes import days_chart
+
+            self._say("Code for this chart:\n\n" + days_chart(*found[0], number=found[0][1] not in profiling.find_time_columns(df)))
             return basic.days_map(df, *found[0])
         import matplotlib.pyplot as plt
 

@@ -252,6 +252,7 @@ def find_key(df: pd.DataFrame, max_size: int = 3, max_candidates: int = 8) -> li
         for combo in combinations(names, size):
             subset = list(combo)
             named = any(name_tokens(c) & (ID_TOKENS | ENTITY_TOKENS | {"strike"}) or is_row_number(df[c]) for c in combo)
+            named = named or any(c in times for c in combo) and any(is_period_number(clean[c], c) for c in combo)
             if not named and not (size == 1 and combo[0] in times):
                 continue
             if duplicate_mask(probe, subset).any():

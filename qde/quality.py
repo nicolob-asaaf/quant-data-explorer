@@ -24,7 +24,7 @@ import pandas as pd
 from . import plain, structure, temporal
 from .parsing import (
     ENTITY_TOKENS, ID_TOKENS, NULL_TOKENS, SOFT_NULL_TOKENS, as_datetime, infer_text_type, is_id_name, is_identifier,
-    holds_lists, is_row_number, is_saved_index, is_text, name_tokens,
+    holds_lists, is_period_number, is_row_number, is_saved_index, is_text, name_tokens,
     numeric_date_kind, parse_boolean, parse_datetime, parse_numeric, safe_nunique,
 )
 from .profiling import (
@@ -42,6 +42,8 @@ WHY = {
     "Placeholder for missing": "The code is treated as a real number or category and distorts every statistic.",
     "Summary rows": "A total among the rows doubles sums, and a footer adds a missing value to every column.",
     "Rare categories": "A model learns little from a few rows, and a new sample may not have the value at all.",
+    "Possible look-ahead": "A value from the end of the day makes a forecast during the day look far better than it can be.",
+    "Date and time apart": "Sorted by the date alone, the rows of one day have no order.",
     "Possible leak": "A column recorded after the outcome makes a model look excellent and fail in use.",
     "Saved row numbers": "It can look predictive when the file is sorted.",
     "Duplicate rows": "Repeated rows count twice and can sit in both train and test.",
@@ -104,8 +106,9 @@ def why(issue: Issue) -> str:
     return WHY.get(issue.title) or WHY.get(issue.check, "")
 
 
-def _rank(issue: Issue) -> tuple[int, int]:
-    return PRIORITY_ORDER[issue.priority], SEVERITY_ORDER[issue.severity]
+def _rank(issue: Issue) -> tuple[int, int, int]:
+    leak = issue.check in ("Possible leak", "Possible look-ahead")  # the most expensive mistake comes first
+    return PRIORITY_ORDER[issue.priority], int(not leak), SEVERITY_ORDER[issue.severity]
 
 
 def _pos(mask: pd.Series | np.ndarray) -> np.ndarray:
@@ -148,17 +151,45 @@ def check_missing(ctx: Context) -> list[Issue]:
         details = pd.DataFrame({"column": partial.index, "missing": partial.to_numpy(),
                                 "missing %": (100 * partial.to_numpy() / n).round(2)})
         worst = 100 * partial.iloc[0] / n
+        reasons = {c: r for c in partial.index[:5] if (r := explain_gap(df, c))}
         issues.append(Issue(
             "Missing values", REVIEW, list(partial.index), int(partial.sum()),
-            f"{mask.sum():,} rows have at least one missing value; the worst column is {worst:.3g}% missing.",
+            f"{mask.sum():,} rows have at least one missing value; the worst column is {worst:.3g}% missing."
+            + "".join(f" `{c}` is missing exactly when {r[0]}." for c, r in reasons.items()),
             "Find out why first: not recorded, not applicable, or lost? Then drop, fill forward within each "
             "identifier (time order only), or keep as missing. Never fill prices backwards: that leaks the future.",
-            ", ".join(f"{c}: {v:,}" for c, v in partial.head(5).items()), _pos(mask), details, {"rows_affected": int(mask.sum())}))
+            ", ".join(f"{c}: {v:,}" for c, v in partial.head(5).items()), _pos(mask), details,
+            {"rows_affected": int(mask.sum()), "reasons": reasons}))
     blank_rows = df.isna().all(axis=1)
     if blank_rows.any():
         issues.append(Issue("Blank rows", ERROR, [], int(blank_rows.sum()), "Rows with no values in any column.",
                             "Remove them.", f"row {df.index[_pos(blank_rows)[0]]}", _pos(blank_rows)))
     return issues
+
+
+def explain_gap(df: pd.DataFrame, col: str) -> tuple[str, str] | None:
+    """(words, condition as code) when another column decides whether ``col`` is filled in."""
+    gone = df[col].isna().to_numpy()
+    if not 0.01 < gone.mean() < 0.99 or min(gone.sum(), (~gone).sum()) < 20:
+        return None
+    for other in df.columns[:60]:
+        s = df[other]
+        number = pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
+        if other == col or holds_lists(s) or not 2 <= safe_nunique(s) <= (500 if number else 50):
+            continue
+        rate = pd.Series(gone, index=s.to_numpy()).groupby(level=0).mean()
+        always, never = rate.index[rate >= 0.999], rate.index[rate <= 0.001]
+        if s.isna().mean() > 0.001 or len(always) + len(never) < len(rate) or not len(always) or not len(never):
+            continue
+        ref = f"df[{str(other)!r}]"
+        if number and always.max() < never.min():
+            return f"`{other}` is below {never.min():g}", f"{ref} < {never.min():g}"
+        if number and always.min() > never.max():
+            return f"`{other}` is above {never.max():g}", f"{ref} > {never.max():g}"
+        if len(always) <= 3:
+            values = always.tolist()
+            return f"`{other}` is {' or '.join(map(repr, values))}", f"{ref}.isin({values!r})"
+    return None
 
 
 def check_placeholders(ctx: Context) -> list[Issue]:
@@ -249,7 +280,19 @@ def _edge_codes(s: pd.Series, v: pd.Series, known: set[float]) -> list[tuple[flo
             code = hits <= 0.02 * len(v) and lo > 0.5 * (hi - lo) and not _is_price(s.name)
         if code:
             out.append((value, (s == value).fillna(False)))
-    return out
+    return out + _survey_codes(s, v, known | {c for c, _ in out})
+
+
+def _survey_codes(s: pd.Series, v: pd.Series, known: set[float]) -> list[tuple[float, pd.Series]]:
+    """96 to 99 (or 996 to 999) above a clear gap: refused, unknown, not applicable. Several can stand side by side."""
+    if name_tokens(s.name) & {"percent", "pct", "score", "share", "percentile", "rate", "price"} or len(v) < 50 or not (v == v.round()).all():
+        return []
+    counts = v.value_counts().sort_index()
+    codes = [c for c in counts.index[-4:] if re.fullmatch(r"9+[6-9]", f"{c:.0f}")]
+    rest = counts[~counts.index.isin(codes)]
+    if not codes or len(rest) < 5 or counts[codes].sum() < 5 or counts[codes].min() < 3 or rest.index[-1] > 0.8 * min(codes) or rest.index[0] < 0:
+        return []
+    return [(float(c), (s == c).fillna(False)) for c in codes if c not in known]
 
 
 # --------------------------------------------------------------------------- duplicates
@@ -268,6 +311,10 @@ def duplicates_are_justified(df: pd.DataFrame, times: list[str] | None = None) -
             return True, f"`{col}` is unique once the copies are removed, so they are the same record."
     times = find_time_columns(df) if times is None else times
     entities = find_entity_columns(df)
+    for entity, period in temporal.find_panels(base, times, entities, limit=1):
+        sizes = temporal.panel_sizes(base, entity, period)
+        if len(sizes) >= 20 and sizes.nunique() == 1 and sizes.iloc[0] > 1:
+            return True, f"Without the copies every `{entity}` has exactly {sizes.iloc[0]:,} rows on each `{period}`, so they are the same record."
     if times:
         ts = as_datetime(base[times[0]])
         daily = bool((ts.dropna() == ts.dropna().dt.normalize()).all())
@@ -412,6 +459,12 @@ def check_duplicate_ids(ctx: Context) -> list[Issue]:
         if 0 < share < 0.2:
             daily = bool((ts.dropna() == ts.dropna().dt.normalize()).all())
             positions = np.flatnonzero(~ctx.dup)[repeated.to_numpy()]
+            if all(temporal.clock_change(t, "autumn") for t in pair["t"][repeated].unique()):
+                return [*issues, Issue(
+                    "Duplicate identifiers", INFO, [entity, time], int(pair[repeated].duplicated().sum()),
+                    f"Some (`{entity}`, `{time}`) pairs appear twice, all when the clocks go back in autumn. That hour happens twice, so both rows are real.",
+                    "Keep both. Use UTC to tell them apart, and expect a join on this key to multiply these rows.",
+                    _ex(pair["t"][repeated].astype(str)), positions[:MAX_ROWS_KEPT], meta={"key": [entity, time]}, title="Clock change")]
             issues.append(Issue(
                 "Duplicate identifiers", ERROR if daily else REVIEW, [entity, time],
                 int(pair[repeated].duplicated().sum()),
@@ -541,9 +594,16 @@ _STRONG_PRICE = {"price", "px", "bid", "ask", "vwap"}
 _PRICE_WORDS = {"adj", "adjusted", "unadjusted", "day", "daily", "prev", "previous", "usd", "eur", "gbp", "chf", "jpy"}
 
 
+_QUANTITY = {"size", "sz", "qty", "quantity", "vol", "volume", "count", "ct", "orders", "n", "depth", "iv", "notional", "amount", "value", "dom",
+             "lots", "shares", "trades", "distance", "imbalance"}
+_POWER = {"mwh", "kwh", "mw", "lbmp", "lmp", "electricity", "epex"}
+
+
 def _is_price(name: object) -> bool:
-    """'open', 'high' or 'last' mean a price on their own, but not in open_accounts or last_payment_amount."""
+    """'open', 'high' or 'last' mean a price on their own, but not in open_accounts, last_payment_amount or bid_volume."""
     tokens = name_tokens(name)
+    if tokens & _QUANTITY:
+        return False
     others = {t for t in tokens - _PRICE - _PRICE_WORDS if not t.isdigit()}
     return bool(tokens & _STRONG_PRICE) or bool(tokens & _PRICE) and not others
 
@@ -561,10 +621,12 @@ def bid_ask_pairs(ctx: Context) -> list[tuple[str, str]]:
     out = []
     for low, col in numeric.items():
         tokens = name_tokens(col)
-        if tokens & {"size", "sz", "qty", "quantity", "vol", "volume", "count", "ct", "orders", "n", "depth", "iv"}:
+        if tokens & _QUANTITY:
             continue
         if "bid" in low and (other := numeric.get(low.replace("bid", "ask", 1))) is not None:
-            out.append((col, other))
+            a, b = ctx.df[col].astype("float64"), ctx.df[other].astype("float64")
+            if ((a - b).abs() / ((a.abs() + b.abs()) / 2).replace(0, np.nan)).median() < 0.2:  # two prices of one thing are close
+                out.append((col, other))
     return out
 
 
@@ -580,6 +642,8 @@ def check_impossible(ctx: Context) -> list[Issue]:
             text = "; ".join(", ".join(f"{c}={v}" for c, v in r.items()) for r in shown.to_dict("records"))
             issues.append(Issue(check, severity, cols, int(mask.sum()), message, fix, text, _pos(mask), meta={"where": where, **meta}))
 
+    power = any(name_tokens(c) & _POWER for c in df.columns)
+    doubt = INFO if power else REVIEW  # power prices are often zero or negative
     for col, kind in ctx.kinds.items():
         if kind != NUMERIC or col in ctx.copies or numeric_date_kind(df[col], col):
             continue
@@ -598,10 +662,15 @@ def check_impossible(ctx: Context) -> list[Issue]:
                 add([col], negative, f"`{col}` should not be negative.", f"({ref} < 0){real}", rule="negative")
         elif _is_price(col) and ((body < 0).mean() < 0.2 or len(df) < 5):
             add([col], negative, f"`{col}` is negative. Real for spreads, power and rare futures prints "
-                                 "(oil in April 2020), wrong for shares.", f"({ref} < 0){real}", REVIEW, rule="negative")
+                                 "(oil in April 2020), wrong for shares.", f"({ref} < 0){real}", doubt, rule="negative")
         if _is_price(col) and 0 < (body == 0).mean() < 0.2:
-            add([col], body == 0, f"`{col}` is zero, which often means no quote rather than a real price.", f"{ref} == 0", REVIEW,
+            add([col], body == 0, f"`{col}` is zero, which often means no quote rather than a real price.", f"{ref} == 0", doubt,
                 rule="zero")
+        if "age" in tokens and not tokens & {"account", "loan", "months", "days", "vehicle", "building"}:
+            young, rest = body < 10, body[body >= 10]
+            if 0 < young.mean() < 0.02 and rest.min() >= 15:
+                add([col], young, f"`{col}` is below 10 in a few rows, although everyone else is {rest.min():.0f} or older.", f"({ref} < 10){real}", REVIEW,
+                    rule="low")
         if "age" in tokens:
             add([col], body > 120, f"`{col}` is above 120.", f"({ref} > 120){real}", rule="high")
         if tokens & {"probability", "prob", "weight", "fraction"} and body.max() > 1 and (body > 1).mean() < 0.05:
@@ -904,16 +973,28 @@ def check_duplicate_columns(ctx: Context) -> list[Issue]:
     if len(df) < 2:
         return issues
     for a, b in identical_columns(df) if ctx.copies else []:
+        if is_saved_index(df[a], a):
+            a, b = b, a  # keep the column that means something
         issues.append(Issue("Duplicated columns", ERROR, [a, b], len(df), f"`{b}` is identical to `{a}`.",
                             f"Drop `{b}`.", f"{a} = {b} in every row"))
     numeric = [c for c, k in ctx.kinds.items() if k == NUMERIC and c not in ctx.copies
                and safe_nunique(df[c]) > 10][:60]
+    linear: set[tuple[int, int]] = set()
     if len(numeric) > 1:
         sample = df[numeric].astype("float64")
         if len(sample) > 20_000:
             sample = sample.sample(20_000, random_state=0)
         corr = sample.replace([np.inf, -np.inf], np.nan).corr(min_periods=10).abs().to_numpy()
-        for i, j in zip(*np.where(np.triu(corr, 1) > 0.999999)):
+        ranks = sample.rank().corr(min_periods=10).abs().to_numpy()
+        running = [df[c].is_monotonic_increasing or df[c].is_monotonic_decreasing for c in numeric]  # clocks and running totals share their order
+        linear = set(zip(*np.where(np.triu(corr, 1) > 0.999999)))
+        for i, j in zip(*np.where(np.triu(ranks, 1) > 0.9999999)):
+            if (i, j) not in linear and not (running[i] and running[j]):
+                issues.append(Issue("Potentially duplicated columns", INFO, [numeric[i], numeric[j]], len(df),
+                                    f"`{numeric[j]}` puts the rows in exactly the same order as `{numeric[i]}`: one can be computed from the other, "
+                                    "such as a logarithm or a logit.", "Keep one. If one of them is the target, the other gives it away.",
+                                    f"{numeric[i]} and {numeric[j]}"))
+        for i, j in sorted(linear):
             issues.append(Issue("Potentially duplicated columns", INFO, [numeric[i], numeric[j]], len(df),
                                 f"`{numeric[j]}` is an exact linear function of `{numeric[i]}`, "
                                 "such as the same quantity in another unit.", "Keep one, once you know the relation.", f"{numeric[i]} and {numeric[j]}"))
@@ -933,7 +1014,13 @@ def check_time_axis(ctx: Context) -> list[Issue]:
                             "Sort before any shift, difference or forward fill.",
                             f"{r.out_of_order:,} step(s) backwards in time", meta={"entity": entity}))
     gaps = r.unexplained
-    if len(gaps):
+    if len(gaps) and r.step is not None and all(temporal.clock_change(a, "spring") and m * r.step <= pd.Timedelta(hours=1)
+                                                for a, m in zip(gaps["after"], gaps["missing"])):
+        issues.append(Issue("Missing time intervals", INFO, [col], int(gaps["missing"].sum()),
+                            f"{len(gaps):,} missing hour(s), all when the clocks go forward in spring. That hour does not exist, so nothing is lost.",
+                            "Nothing to do. Use UTC if you need equal steps.",
+                            ", ".join(f"{a} → {b}" for a, b in zip(gaps['after'].head(3), gaps['before'].head(3))), details=gaps, title="Clock change"))
+    elif len(gaps):
         issues.append(Issue("Missing time intervals", REVIEW, [col], int(gaps["missing"].sum()),
                             f"{len(gaps):,} unexplained gap(s) in {r.frequency} data. Weekends, session breaks and "
                             "common holidays are already excluded.",
@@ -948,6 +1035,75 @@ def check_time_axis(ctx: Context) -> list[Issue]:
     return issues
 
 
+def check_split_time(ctx: Context) -> list[Issue]:
+    """A date in one column and the time of day in another: together they are the time axis."""
+    if not ctx.times:
+        return []
+    date = ctx.times[0]
+    ts = as_datetime(ctx.df[date]).dropna()
+    if ts.empty or (ts != ts.dt.normalize()).any():
+        return []
+    for other in ctx.times[1:]:  # a complete timestamp is there already
+        whole = as_datetime(ctx.df[other]).dropna()
+        if (whole != whole.dt.normalize()).any():
+            return []
+    for col in ctx.df.columns:
+        s = ctx.df[col].dropna()
+        if col == date or not is_text(ctx.df[col]) or s.empty or not name_tokens(col) & {"time", "hour", "hhmm", "clock"}:
+            continue
+        clock = s.head(5_000).astype("string").str.strip().str.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?").fillna(False)
+        if clock.all():
+            return [Issue("Date and time apart", REVIEW, [date, col], len(s), f"`{date}` holds the day and `{col}` the time of day.",
+                          "Join them into one column before sorting, taking differences or looking for gaps.",
+                          f"{ctx.df[date].dropna().iloc[0]} and {s.iloc[0]}", meta={"seconds": bool(s.head(5_000).astype("string").str.count(":").eq(2).all())})]
+    return []
+
+
+_EARLIER = {"prev", "previous", "prior", "yesterday", "lag", "lagged", "open", "opening", "start", "initial"}
+
+
+def check_day_values(ctx: Context) -> list[Issue]:
+    """Columns with one value for a whole day in data with many rows a day, such as a closing price.
+
+    The value stands in the first row of the day already, so it must not come from its end.
+    """
+    df = ctx.df
+    panel = temporal.find_panels(df, ctx.times, ctx.entities, limit=1)
+    if panel:
+        entity, period = panel[0]
+        group = [df[entity].to_numpy(), temporal._days(df, period).to_numpy()]
+    elif ctx.times:
+        entity, period = None, ctx.times[0]
+        group = [np.zeros(len(df)), temporal._days(df, period).to_numpy()]
+    else:
+        return []
+    codes = pd.MultiIndex.from_arrays(group).factorize()[0]
+    if codes.max() < 9 or np.median(np.bincount(codes[codes >= 0])) < 5:
+        return []
+    issues, probe = [], codes < 50
+    for col, kind in ctx.kinds.items():
+        s = df[col]
+        if kind != NUMERIC or col in (entity, period) or col in ctx.times or col in ctx.copies or is_identifier(s, col) or is_period_number(s, col) \
+                or name_tokens(col) & _EARLIER or numeric_date_kind(s, col):
+            continue
+        v = s.astype("float64")
+        if v[probe].groupby(codes[probe]).nunique().gt(1).mean() > 0.02:
+            continue
+        g = v.groupby(codes)
+        daily, spread = g.first(), g.max() - g.min()
+        if daily.notna().sum() < 10 or (spread > 0).mean() > 0.001:
+            continue
+        owner = pd.Series(group[0]).groupby(codes).first()
+        if daily.groupby(owner.to_numpy()).nunique().median() < max(3, 0.2 * len(daily) / owner.nunique()):
+            continue  # it hardly changes from day to day: a property, not news of the day
+        whose = f"`{entity}` and `{period}`" if entity else "day"
+        issues.append(Issue("Possible look-ahead", REVIEW, [col], int(daily.notna().sum()),
+                            f"`{col}` has one value per {whose}, and it is there from the first row of the day. Was it known at that moment?",
+                            f"If `{col}` is only known at the end of the day, like a closing price, leave it out or use the value of the day before.",
+                            _ex(daily.dropna().head(3)), meta={"entity": entity, "period": period, "number": period not in ctx.times}))
+    return issues
+
+
 def check_days(ctx: Context) -> list[Issue]:
     """Does every identifier have the same dates? Works with dates and with day numbers such as date_id."""
     return [_days_of(ctx, *panel) for panel in temporal.find_panels(ctx.df, ctx.times, ctx.entities)]
@@ -957,7 +1113,9 @@ def _days_of(ctx: Context, entity: str, period: str) -> Issue:
     table, total = temporal.days_table(ctx.df, entity, period)
     meta: dict = {"entity": entity, "period": period, "number": period not in ctx.times}
     more = ""
-    usual, fewer, pairs = temporal.rows_per_day(ctx.df, entity, period)
+    usual, fewer, pairs, days = temporal.rows_per_day(ctx.df, entity, period)
+    if fewer and period in ctx.times and all(temporal.clock_change(t, "spring") for t in days):
+        fewer = 0  # that day has 23 hours
     if usual > 1:
         meta["usual"] = usual
         more = f" Each has {usual:,} rows per date" + (f", but {fewer:,} of {pairs:,} have fewer." if fewer else ".")
@@ -984,7 +1142,7 @@ CHECKS: list[Callable[[Context], list[Issue]]] = [
     check_missing, check_placeholders, check_saved_index, check_duplicate_rows, check_hidden_copies,
     check_duplicate_ids, check_row_groups, check_unit_errors, check_publication, check_types, check_dates,
     check_impossible, check_outliers, check_categories, check_formatting, check_constant, check_duplicate_columns,
-    check_time_axis, check_days,
+    check_time_axis, check_days, check_split_time, check_day_values,
 ]
 
 
@@ -1034,18 +1192,18 @@ def check_target(df: pd.DataFrame, target: str) -> list[Issue]:
     if not is_binary(df[target]):
         return []
     issues = []
-    y = df[target]
+    y = df[target].astype("string").fillna("missing") if is_text(df[target]) else df[target].astype("float64")
     for row in single_auc(df, target).to_dict("records"):
         col, auc, filled = row["column"], row["AUC"], row["AUC of being filled in"]
         question = "possible leak: was this known at prediction time?"
         if auc > AUC_HIGH or auc < 1 - AUC_HIGH:
             text = f"`{col}` alone separates `{target}` with an AUC of {auc:.3f} (0.5 is chance): {question}"
-            groups = df[col].groupby(y.astype("float64").to_numpy())
-            shown = "; ".join(f"{target}={int(k)}: {_ex(g.dropna().head(1))}" for k, g in groups)
+            groups = df[col].groupby(y.to_numpy())
+            shown = "; ".join(f"{target}={k if isinstance(k, str) else int(k)}: {_ex(g.dropna().head(1))}" for k, g in groups)
         elif filled > AUC_HIGH or filled < 1 - AUC_HIGH:
             text = f"Whether `{col}` is filled in separates `{target}` with an AUC of {filled:.3f} (0.5 is chance): {question}"
-            rate = df[col].notna().groupby(y.astype("float64").to_numpy()).mean()
-            shown = "; ".join(f"{target}={int(k)}: filled in {100 * v:.0f}% of rows" for k, v in rate.items())
+            rate = df[col].notna().groupby(y.to_numpy()).mean()
+            shown = "; ".join(f"{target}={k if isinstance(k, str) else int(k)}: filled in {100 * v:.0f}% of rows" for k, v in rate.items())
         else:
             continue
         issues.append(Issue("Possible leak", REVIEW, [col], row["rows"], text,
@@ -1096,7 +1254,7 @@ def summarize(issues: list[Issue], limit: int = 4) -> list[Issue]:
         groups.setdefault((issue.check, issue.severity, issue.priority, issue.title), []).append(issue)
     out = []
     for (check, severity, priority, title), group in groups.items():
-        if len(group) <= limit or check in ("Impossible values", "Unit errors", "Possible leak"):
+        if len(group) <= limit or check in ("Impossible values", "Unit errors", "Possible leak", "Possible look-ahead"):
             out.extend(group)
             continue
         columns = list(dict.fromkeys(c for i in group for c in i.columns))

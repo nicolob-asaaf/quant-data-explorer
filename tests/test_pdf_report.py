@@ -1,7 +1,6 @@
 """Change 1: the report as a PDF that prints well."""
 
 import re
-import zlib
 
 import numpy as np
 import pandas as pd
@@ -71,17 +70,24 @@ def test_first_page_names_the_date_range_and_only_what_needs_action():
     assert not any(f"[{data.issues.index(i)}]" in text for i in known)
 
 
-def test_only_grey_is_needed_to_read_it(tmp_path):
-    out = qde.explore(loans(), quiet=True).report().to_pdf(tmp_path / "r.pdf")
-    colours, greys = set(), 0
-    for stream in re.findall(rb"stream\r?\n(.*?)endstream", out.read_bytes(), re.S):
-        try:
-            content = zlib.decompress(stream)
-        except zlib.error:
-            continue
-        greys += len(re.findall(rb"[\d.]+ [gG]\b", content))
-        colours |= {tuple(m.split()) for m in re.findall(rb"([\d.]+ [\d.]+ [\d.]+) (?:rg|RG)\b", content)}
-    assert greys > 50 and all(len(set(c)) == 1 for c in colours)
+def test_it_reads_well_in_black_and_white():
+    """Every text and every mark differs clearly in brightness from what it stands on."""
+    from matplotlib.colors import to_rgb
+
+    from qde import basic, pdf
+
+    def light(colour):
+        c = np.asarray(to_rgb(colour))
+        return float(np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4) @ [0.2126, 0.7152, 0.0722])
+
+    def contrast(a, b):
+        hi, lo = sorted((light(a), light(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    for ink in (pdf.INK, pdf.SOFT, pdf.ACCENT, pdf.SLATE, basic.QUIET):
+        assert contrast(ink, "white") >= 4.5 and contrast(ink, pdf.PANEL) >= 4.5
+    assert all(contrast(back, ink) >= 4.5 for back, ink in pdf.CHIP.values())
+    assert contrast(basic.GONE, basic.THERE) >= 3 and contrast(pdf.ACCENT, pdf.FAINT) >= 3
 
 
 @pytest.mark.parametrize("df", [
@@ -125,3 +131,18 @@ def test_measured_widths_agree_with_matplotlib(tmp_path):
         text = "Total amount funded in policy_code 1: 2,087,217 (100.0%)"
         real = fig.text(0, 0, text, fontsize=40, fontweight="bold" if bold else "normal", family="DejaVu Sans").get_window_extent(renderer).width
         assert pdf.width(text, 40, bold) == pytest.approx(real, rel=0.02)
+
+
+def test_the_small_plots_are_visible_on_their_panels():
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.colors import to_rgb
+
+    from qde import pdf
+
+    data = qde.explore(loans(), quiet=True).report()._data
+    page = pdf.plot_pages(data)[0]
+    canvas = FigureCanvasAgg(pdf._draw(page, 1, 1, "x"))
+    canvas.draw()
+    seen = np.asarray(canvas.buffer_rgba())[:, :, :3].reshape(-1, 3)
+    bars = (np.abs(seen - 255 * np.asarray(to_rgb(pdf.FILL))).max(axis=1) <= 2).sum()
+    assert bars > 2_000

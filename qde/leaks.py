@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .operations import OperationError
-from .parsing import as_datetime, infer_text_type, is_text, parse_numeric, safe_nunique
+from .parsing import _FALSE, _TRUE, as_datetime, holds_lists, infer_text_type, is_text, parse_numeric, safe_nunique
 from .profiling import column_kind, find_time_columns
 from .structure import publication
 
@@ -77,11 +77,28 @@ def _purity(feature: pd.Series, target: np.ndarray) -> tuple[float, float]:
     return float(table.max(axis=1).sum() / table.to_numpy().sum()), float(table.sum(axis=0).max() / table.to_numpy().sum())
 
 
+def binary_target(s: pd.Series) -> pd.Series | None:
+    """The target as 0.0 and 1.0, or None when it does not have exactly two values.
+
+    Yes/no and true/false are read as words. Of two other values the later one in the alphabet, or the larger, counts as 1.
+    """
+    if holds_lists(s) or pd.api.types.is_datetime64_any_dtype(s) or safe_nunique(s) != 2:
+        return None
+    values = s.dropna().unique().tolist()
+    if is_text(s):
+        words = {v: str(v).strip().lower() for v in values}
+        if set(words.values()) & _TRUE and set(words.values()) & _FALSE:
+            one = next(v for v, w in words.items() if w in _TRUE)
+        else:
+            one = max(values, key=str)
+    else:
+        one = max(values)
+    return (s == one).astype("float64").where(s.notna()).astype("float64")
+
+
 def is_binary(s: pd.Series) -> bool:
-    """A 0/1 or true/false column in which both values occur."""
-    if not (pd.api.types.is_bool_dtype(s) or pd.api.types.is_numeric_dtype(s)):
-        return False
-    return set(s.dropna().astype("float64").unique()) == {0.0, 1.0}
+    """Does the column have exactly two values?"""
+    return binary_target(s) is not None
 
 
 def _signed_auc(x: np.ndarray, yes: np.ndarray, enough: int = 5) -> float:
@@ -121,9 +138,9 @@ def single_auc(df: pd.DataFrame, target: str) -> pd.DataFrame:
     left out; whether a value is there at all is measured separately.
     """
     if not is_binary(df[target]):
-        raise OperationError(f"The target '{target}' must be 0/1 with both values present. Create one first, for example with d.create().")
+        raise OperationError(f"The target '{target}' must be 0/1 or have exactly two values. Create one first, for example with d.create().")
     part = df[df[target].notna().to_numpy()]
-    yes = part[target].astype("float64").to_numpy() == 1
+    yes = binary_target(part[target]).to_numpy() == 1
     rows = []
     for col in part.columns:
         if col == target:
