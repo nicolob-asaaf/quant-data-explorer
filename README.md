@@ -8,7 +8,7 @@ Exploration and cleaning only: no models, features or strategies.
     pip install -r requirements.txt
     streamlit run app.py
 
-Python 3.10 or newer. Data stays on your computer: the app listens on localhost only and Streamlit's usage statistics are off.
+Python 3.8 or newer with pandas 2.0.3 or newer (the web app needs Python 3.10). Data stays on your computer: the app listens on localhost only and Streamlit's usage statistics are off.
 Click **Load sample data** to try it on a price panel with planted errors.
 
 ## Use it as an import

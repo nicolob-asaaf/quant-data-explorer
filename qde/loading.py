@@ -5,6 +5,7 @@ from __future__ import annotations
 import bz2
 import csv
 import gzip
+import contextlib
 import io
 import json
 import lzma
@@ -252,11 +253,11 @@ def read_text_table(raw: bytes, delimiter: str | None = None, header_row: int | 
         try:
             df = pd.read_csv(io.BytesIO(raw), low_memory=False, dtype=keep_text or None, **kwargs)
         except pd.errors.ParserError:
-            with warnings.catch_warnings(record=True) as caught:
+            with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stderr(io.StringIO()) as printed:
                 warnings.simplefilter("always")
                 df = pd.read_csv(io.BytesIO(raw), low_memory=False, dtype=keep_text or None,
                                  on_bad_lines="warn", **kwargs)
-            skipped = sum(len(re.findall(r"Skipping line", str(w.message))) for w in caught)
+            skipped = len(re.findall("Skipping line", " ".join([printed.getvalue(), *(str(w.message) for w in caught)])))  # pandas before 2.2 prints it
             kwargs["on_bad_lines"] = "skip"
             notes.append(f"WARNING: {skipped or 'Some'} malformed line(s) had too many fields and were skipped.")
     except pd.errors.EmptyDataError as exc:
@@ -363,7 +364,7 @@ def _excel_header(raw_sheet: pd.DataFrame) -> int | list[int]:
     if len(rest) > 2 and top.isna().any():
         second = rest.iloc[0]
         text = second.dropna().map(lambda v: isinstance(v, str))
-        body_numeric = rest.iloc[1:].map(lambda v: isinstance(v, (int, float)) and not pd.isna(v)).mean().gt(0.5)
+        body_numeric = rest.iloc[1:].apply(lambda c: c.map(lambda v: isinstance(v, (int, float)) and not pd.isna(v))).mean().gt(0.5)
         if len(text) and text.all() and second.notna().sum() > top.notna().sum() and body_numeric[second.notna()].any():
             return [start, start + 1]
     return start

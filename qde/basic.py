@@ -246,7 +246,7 @@ def draw_days(ax, grid: np.ndarray, names: list[str], lacks: list[str], dates: l
             wide.append(max(b - a, total / 250))  # a single day stays visible among thousands
     ax.barh(y, wide, left=left, height=0.62, color=GONE)
     ax.set_yticks(range(n), [s[:18] for s in names], fontsize=size)
-    for k, (label, text) in enumerate(zip(ax.get_yticklabels(), lacks, strict=True)):
+    for k, (label, text) in enumerate(zip(ax.get_yticklabels(), lacks)):
         have = int(grid[k].sum())
         label.set_color(DARK if text else QUIET)
         label.set_fontweight("bold" if text else "normal")

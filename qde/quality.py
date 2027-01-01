@@ -556,7 +556,7 @@ def check_dates(ctx: Context) -> list[Issue]:
                 f"`{col}` mixes {len(p.formats)} date formats ({listing}).",
                 "Convert to a datetime, which removes the difference: d.clean() does it when every format is certain. "
                 "d.rows() on this finding prints the pd.to_datetime code.", _ex(p.examples),
-                meta={"to": "datetime"} | ({} if p.conflict or p.ambiguous else {"code": plain.dates(s)})))
+                meta={"to": "datetime", **({} if p.conflict or p.ambiguous else {"code": plain.dates(s)})}))
         elif not (p.conflict or p.ambiguous):
             code = plain.to_datetime_call(s)
             run = f"Run {code}. d.clean() does the same." if "\n" not in code else \
@@ -1231,7 +1231,7 @@ def _run_all(df: pd.DataFrame) -> list[Issue]:
     ctx.dup = ctx.dup if dup is None else dup  # type: ignore[assignment]
     ctx.copies = attempt("identical columns", lambda: {b for _, b in identical_columns(df)}) or set()  # type: ignore[assignment]
     for check in CHECKS:
-        issues += attempt(check.__name__.removeprefix("check_").replace("_", " "), lambda c=check: c(ctx)) or []  # type: ignore[operator, misc]
+        issues += attempt(check.__name__[len("check_"):].replace("_", " "), lambda c=check: c(ctx)) or []  # type: ignore[operator, misc]
     return issues
 
 
@@ -1269,7 +1269,7 @@ def summarize(issues: list[Issue], limit: int = 4) -> list[Issue]:
         out.append(Issue(check, severity, columns, sum(i.count for i in group),
                          f"The same finding in {len(group)} columns or pairs. The first: {group[0].message}", treatment,
                          group[0].examples, rows, details.sort_values("observations", ascending=False, kind="stable").reset_index(drop=True),
-                         meta={"parts": group} | ({"code": "\n".join(codes)} if codes else {}), priority=priority, title=title))
+                         meta={"parts": group, **({"code": "\n".join(codes)} if codes else {})}, priority=priority, title=title))
     return sorted(out, key=_rank)
 
 

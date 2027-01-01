@@ -186,7 +186,7 @@ def layout_table(headers: list[str], widths: list[float], rows: list[list[object
     def new_page() -> float:
         page = Page(shape, title=title)
         pages.append(page)
-        for x, right, head in zip(edges, edges[1:], headers, strict=False):
+        for x, right, head in zip(edges, edges[1:], headers):
             page.add(x, page.top - size, head, size, True, SOFT, limit=right)
         page.shapes.append(("line", MARGIN, page.top - size - 6, usable, 0, SOFT))
         return page.top - size - 8
@@ -195,7 +195,7 @@ def layout_table(headers: list[str], widths: list[float], rows: list[list[object
     room = y - pages[0].bottom
     for row in rows:
         cells = [c if isinstance(c, Cell) else Cell([(str(c), False, INK)]) for c in row]
-        lines = [c.lines(right - x - gap, size) for c, x, right in zip(cells, edges, edges[1:], strict=False)]
+        lines = [c.lines(right - x - gap, size) for c, x, right in zip(cells, edges, edges[1:])]
         tall = max(map(len, lines), default=0)
         if tall * step + 9 > y - pages[-1].bottom and tall * step + 9 <= room:
             y = new_page()
@@ -205,7 +205,7 @@ def layout_table(headers: list[str], widths: list[float], rows: list[list[object
             if fit == 0:
                 y = new_page()
                 continue
-            for x, right, cell, source in zip(edges, edges[1:], lines, cells, strict=False):
+            for x, right, cell, source in zip(edges, edges[1:], lines, cells):
                 if source.chip:
                     if not start:
                         pages[-1].chip(x, y - 4 - size, source.chip, size, source.chip)
@@ -329,7 +329,7 @@ def _columns_cell(issue: Issue, total: int) -> str:
     if issue.check in WHOLE_ROWS and len(issue.columns) == total:
         return "all columns"
     if issue.details is not None and {"columns", "observations"} <= set(issue.details):  # merged: one line per column
-        lines = [f"{c}: {n:,}" for c, n in zip(issue.details["columns"], issue.details["observations"], strict=True)]
+        lines = [f"{c}: {n:,}" for c, n in zip(issue.details["columns"], issue.details["observations"])]
         return ("\n" if len(lines) <= 12 else ", ").join(lines[:MAX_NAMES] + ([f"and {len(lines) - MAX_NAMES:,} more: d.issues()"] if len(lines) > MAX_NAMES else []))
     return "\n".join([_names(issue.columns, MAX_NAMES)])
 
@@ -573,7 +573,7 @@ def _dates(ax, ts: pd.Series) -> str:  # noqa: ANN001
     ax.stairs(counts.to_numpy(), np.arange(len(counts) + 1) - 0.5, fill=True, facecolor=FILL, edgecolor="none")
     ticks = sorted({0, len(counts) - 1})
     ax.set_xticks(ticks, [str(counts.index[k]) for k in ticks])
-    for label, side in zip(ax.get_xticklabels(), ("left", "right"), strict=False):
+    for label, side in zip(ax.get_xticklabels(), ("left", "right")):
         label.set_ha(side if len(ticks) > 1 else "center")
     ax.set_ylim(bottom=0)
     ax.set_xlim(-0.5, len(counts) - 0.5)
@@ -596,7 +596,7 @@ def _bars(ax, s: pd.Series, marked: set[str], room: float) -> str:  # noqa: ANN0
     shown = shown.sort_values(ascending=False, kind="stable")
     y = np.arange(len(shown))[::-1]
     ax.barh(y, shown.to_numpy(), color=FILL, edgecolor="none", height=0.7)
-    for at, n in zip(y, shown.to_numpy(), strict=True):
+    for at, n in zip(y, shown.to_numpy()):
         ax.text(n, at, f" {n:,}", va="center", fontsize=5.8)
     ax.set_yticks(y, [_short(repr(v) if v != v.strip() else v or "(empty text)", room * 0.42, 6) for v in shown.index])
     ax.set_xlim(0, shown.max() * 1.3)
@@ -672,7 +672,8 @@ def plot_pages(data: ReportData) -> list[Page]:
                 ax = fig.add_axes((*_share(x + pad, floor + 12), *_share(w - pad, h - 14)))
                 ax.tick_params(labelsize=6, length=2, width=0.5, color=SOFT)
                 ax.spines[["top", "right"]].set_visible(False)
-                ax.spines[["left", "bottom"]].set(linewidth=0.6, color="#b9c3cf")
+                for side in ("left", "bottom"):
+                    ax.spines[side].set(linewidth=0.6, color="#b9c3cf")
                 try:
                     note = _plot(ax, data, df, col, numbers, w)
                 except Exception as exc:  # one column that cannot be drawn must not cost the report
